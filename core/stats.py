@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import math
 
-from .constants import NATURES, STATS, nature_multiplier
+from .constants import NATURES, STAT_LABEL, STATS, nature_multiplier
 
 
 def js_round(x: float) -> int:
@@ -59,3 +59,119 @@ def hp_nature_hint(race_hp: int, observed_max_hp: int) -> str:
     if mults == {1.0}:
         return "生命无修正"
     return "待定"
+
+
+class NatureEstimator:
+    """基于 31 种性格 × 0..60 离散个体的联合约束传播模型（Lv60）。
+
+    核心原理：
+    - 精灵只有唯一一个性格 n ∈ NATURES（31 种），它同时决定六维各自的性格倍率 m ∈ {0.9, 1.0, 1.2}；
+    - 任一维度（最大生命、受击防御、攻击物/魔攻、先后手速度）一旦排除某个性格倍率，
+      对应性格立刻从 possible_natures 中淘汰，并联动收窄其余所有维度的取值区间；
+    - 若某次观测与当前候选集无交集（如存在未建模机制/Buff），自动原子回滚不破坏状态。
+    """
+
+    def __init__(self, race: dict):
+        self.race = dict(race)
+        self.possible_natures: set[str] = set(NATURES.keys())
+        self.valid_ivs: dict[str, dict[float, set[int]]] = {
+            k: {m: set(range(0, 61)) for m in (0.9, 1.0, 1.2)}
+            for k in STATS
+        }
+        # 预计算 (stat, mult) -> {stat_val: [ivs]} 加速查询
+        self._val_cache: dict[tuple[str, float, int], int] = {
+            (k, m, iv): calc_stat(k, self.race[k], iv, m)
+            for k in STATS for m in (0.9, 1.0, 1.2) for iv in range(0, 61)
+        }
+
+    def _active_mults(self, stat: str, natures: set[str] | None = None) -> set[float]:
+        ns = self.possible_natures if natures is None else natures
+        return {nature_multiplier(n, stat) for n in ns}
+
+    def possible_values(self, stat: str) -> set[int]:
+        out: set[int] = set()
+        for m in self._active_mults(stat):
+            for iv in self.valid_ivs[stat][m]:
+                out.add(self._val_cache[(stat, m, iv)])
+        return out
+
+    def ranges(self) -> dict[str, list[int]]:
+        res: dict[str, list[int]] = {}
+        for k in STATS:
+            if k == "hp":
+                continue
+            vals = self.possible_values(k)
+            if vals:
+                res[k] = [min(vals), max(vals)]
+        return res
+
+    def observe_max_hp(self, observed_max_hp: int) -> bool:
+        if not observed_max_hp or observed_max_hp <= 0:
+            return False
+        return self.observe_stat_values("hp", {int(observed_max_hp)})
+
+    def observe_stat_values(self, stat: str, allowed_values: set[int]) -> bool:
+        """用某维度的合法整数面板集合收束对应个体与候选性格（无解时原子回滚并返回 False）。"""
+        if stat not in self.valid_ivs or not allowed_values:
+            return False
+        new_iv_map: dict[float, set[int]] = {}
+        for m in (0.9, 1.0, 1.2):
+            new_iv_map[m] = {
+                iv for iv in self.valid_ivs[stat][m]
+                if self._val_cache[(stat, m, iv)] in allowed_values
+            }
+        new_natures = {
+            n for n in self.possible_natures
+            if new_iv_map[nature_multiplier(n, stat)]
+        }
+        if not new_natures:
+            return False  # 无解保护：绝不把状态收束成空集
+        self.valid_ivs[stat] = new_iv_map
+        self.possible_natures = new_natures
+        return True
+
+    def set_nature(self, nature_id: str) -> None:
+        if nature_id not in NATURES:
+            return
+        self.possible_natures = {nature_id}
+        # 若该性格某维此前被旧观测清空，重置为 0..60 以保证手动指定总有效
+        for k in STATS:
+            m = nature_multiplier(nature_id, k)
+            if not self.valid_ivs[k][m]:
+                self.valid_ivs[k][m] = set(range(0, 61))
+
+    def summary(self, usage_natures: list | None = None) -> tuple[str, str]:
+        """返回 (简短性格标签, 悬浮详情提示)。"""
+        ns = self.possible_natures
+        if not ns:
+            return "未知", ""
+        # 按 PvP 使用率排序候选性格
+        usage_pct = {name: float(pct) for name, pct in (usage_natures or [])}
+        ordered = sorted(
+            (NATURES[nid] for nid in ns),
+            key=lambda n: (-usage_pct.get(n["name"], -1.0), n["name"]),
+        )
+        names_preview = []
+        for n in ordered[:8]:
+            pct = usage_pct.get(n["name"])
+            names_preview.append(f"{n['name']}({pct:.0f}%)" if pct is not None else n["name"])
+        if len(ordered) > 8:
+            names_preview.append(f"等{len(ordered)}种")
+        tip = f"剩余可能性格({len(ordered)})：" + "、".join(names_preview)
+
+        if len(ordered) == 1:
+            n = ordered[0]
+            return f"性格:{n['name']}", tip
+
+        ups = {NATURES[nid]["up"] for nid in ns}
+        downs = {NATURES[nid]["down"] for nid in ns}
+        if len(ups) == 1 and None not in ups:
+            st_lbl = STAT_LABEL[next(iter(ups))]
+            return f"+{st_lbl}({len(ordered)})", tip
+        if len(downs) == 1 and None not in downs:
+            st_lbl = STAT_LABEL[next(iter(downs))]
+            return f"-{st_lbl}({len(ordered)})", tip
+        hp_mults = self._active_mults("hp")
+        if hp_mults == {1.0} and len(ordered) < len(NATURES):
+            return f"生命平({len(ordered)})", tip
+        return "", tip

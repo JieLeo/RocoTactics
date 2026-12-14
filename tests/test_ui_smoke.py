@@ -76,5 +76,6 @@ def test_update_dialog_smoke(app, tmp_path):
         {"id": 20230020, "name": "攻击印记", "n": 2, "scope": "area"},
         {"id": 20580010, "name": "冻结", "n": 1, "scope": "persist"},
         {"id": 20010010, "name": "物攻等级提升", "n": 1, "scope": "temp"},
+        {"id": 20010038, "name": "", "n": 1, "scope": "persist"},
     ])
-    assert "印 攻击印记×2" in html and "固 冻结" in html and "物攻等级提升" in html
+    assert "印·攻击印记×2" in html and "冻结" in html and "物攻等级提升" in html and "固" not in html

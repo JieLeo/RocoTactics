@@ -440,6 +440,7 @@ class HudWindow(QWidget):
         self.en_hp = HpBar()
         self.en_buffs = QLabel("")
         self.en_buffs.setWordWrap(True)
+        self.en_buffs.setToolTip("琥珀色[印]=场地印记(换宠留场)｜紫色=随宠持久(如冻结，离场保留)｜灰蓝=临时(离场清除)")
         self.en_speed = QLabel("")
         self.en_speed.setWordWrap(True)
         self.en_stats = QLabel("")
@@ -470,6 +471,7 @@ class HudWindow(QWidget):
         self.my_hp = HpBar()
         self.my_buffs = QLabel("")
         self.my_buffs.setWordWrap(True)
+        self.my_buffs.setToolTip("琥珀色[印]=场地印记(换宠留场)｜紫色=随宠持久(如冻结，离场保留)｜灰蓝=临时(离场清除)")
         bl.addWidget(self.my_head)
         bl.addWidget(self.my_hp)
         bl.addWidget(self.my_buffs)
@@ -764,14 +766,17 @@ class HudWindow(QWidget):
     def _buffs_html(buffs: list[dict]) -> str:
         parts = []
         for b in buffs:
+            name = (b.get("name") or "").strip()
+            if not name:
+                continue
             cnt = "" if b["n"] <= 1 else f'×{b["n"]}'
             sc = b.get("scope", "temp")
             if sc == "area":
-                parts.append(f'<span style="background:#4b3d1e;color:#ffd479;border-radius:3px;padding:0 4px">印 {b["name"]}{cnt}</span>')
+                parts.append(f'<span style="background:#4b3d1e;color:#ffd479;border-radius:3px;padding:0 4px">印·{name}{cnt}</span>')
             elif sc == "persist":
-                parts.append(f'<span style="background:#3e315c;color:#d2c4ff;border-radius:3px;padding:0 4px">固 {b["name"]}{cnt}</span>')
+                parts.append(f'<span style="background:#3e315c;color:#d2c4ff;border-radius:3px;padding:0 4px">{name}{cnt}</span>')
             else:
-                parts.append(f'<span style="background:#3a4a6a;border-radius:3px;padding:0 4px">{b["name"]}{cnt}</span>')
+                parts.append(f'<span style="background:#3a4a6a;border-radius:3px;padding:0 4px">{name}{cnt}</span>')
         return " ".join(parts)
 
     # ------------------------------------------------------------ 渲染
@@ -784,10 +789,16 @@ class HudWindow(QWidget):
         sub_px = max(9, self.font_px - 1)
         if en:
             tr_tag = f' <span style="background:#2d3b55;color:#a9d1ff;border-radius:3px;padding:0 4px;font-size:{sub_px}px;">{en["trait_name"]}</span>' if en.get("trait_name") else ""
+            nat_txt = en.get("nature_tag") or en.get("hp_hint") or ""
             self.en_head.setText(f'<b style="font-size:{head_px}px">敌 {en["name"]}</b> {type_html(en["types"])}{tr_tag}'
-                                 + (f' <span style="color:#9aa3b8">{en["hp_hint"]}</span>' if en["hp_hint"] else "")
+                                 + (f' <span style="color:#9aa3b8">{nat_txt}</span>' if nat_txt else "")
                                  + ("  <span style='color:#ff9a9a'>弱点 " + " ".join(f"{e}×{m:g}" for e, m in en.get("weak", [])[:3]) + "</span>" if en.get("weak") else ""))
-            self.en_head.setToolTip(f'{en["trait_name"]}：{en["trait_desc"]}' if en.get("trait_name") else "")
+            tips = []
+            if en.get("trait_name"):
+                tips.append(f'{en["trait_name"]}：{en["trait_desc"]}')
+            if en.get("nature_tip"):
+                tips.append(en["nature_tip"])
+            self.en_head.setToolTip("\n".join(tips))
             self.en_hp.set_values(en["hp"], en["max_hp"], en["energy"], en["alive"], en.get("shield", 0))
             en_b = self._buffs_html(en["buffs"])
             self.en_buffs.setText(en_b)

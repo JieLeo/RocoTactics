@@ -203,7 +203,7 @@ class EventConverter:
         buffs: dict[int, int] = {}
         area_buff_ids: list[int] = []
         for bf in _as_list(inside.get("buffs")):
-            if isinstance(bf, dict) and not bf.get("del_flag"):
+            if isinstance(bf, dict) and not bf.get("del_flag") and not bf.get("is_hidden"):
                 bid = _iv(bf.get("buff_id"))
                 if bid:
                     stk = _iv(bf.get("stack"))
@@ -358,6 +358,8 @@ class EventConverter:
                             stack = _iv(ps.get("buff_stack_result"))
                             break
                 if side and bid:
+                    if binfo.get("is_hidden") and btype in (1, 2):
+                        continue
                     signs = [_iv(x) for x in _as_list(binfo.get("group_sign"))]
                     is_area = 26 in signs
                     if btype == 3 or (stack is not None and stack <= 0):
@@ -614,6 +616,8 @@ class EventConverter:
                 for w in (d.get("wrappers") or []):
                     c = self._creature_legacy(w)
                     is_mine = (w.get("pet_id") in self.my_pet_ids) if self.my_pet_ids else bool(c["stats"])
+                    if not is_mine:
+                        c["skills"] = []
                     (my if is_mine else en).append(c)
                 if my or en:
                     return [{"kind": "battle_enter", "my": my, "enemy": en, "round": d.get("round"),

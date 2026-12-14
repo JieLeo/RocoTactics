@@ -35,7 +35,8 @@ class PetState:
     extra_types: tuple = ()  # 局内动态附加系别 (extra_sdt)
     known: dict = field(default_factory=dict)  # 精确面板（我方/协议直接给出）
     ranges: dict = field(default_factory=dict)  # stat -> [lo, hi]（对手推算）
-    skills: list = field(default_factory=list)  # 我方：已装备技能；对手：已暴露技能
+    estimator: st.NatureEstimator | None = None  # 对手 31性格×0..60个体 联合约束模型
+    skills: list = field(default_factory=list)  # 我方：已装备技能；对手：仅本局已实际释放的主动技能
     buffs: dict = field(default_factory=dict)  # buff_id -> 层数
     hp_hint: str = ""
     seen_active: bool = False
@@ -85,7 +86,7 @@ class BattleTracker:
         if len(self.log) > 40:
             self.log.pop(0)
 
-    def _pet_state(self, side: str, p: dict, slot: int) -> PetState:
+    def _pet_state(self, side: str, p: dict, slot: int, *, observed_hp: bool = True) -> PetState:
         pet = self.db.get_pet(p.get("pet_id")) or (self.db.find_pet(p.get("name", "")) if p.get("name") else None)
         ps = PetState(side=side, slot=slot, pet_id=p.get("pet_id") or (pet.id if pet else None),
                       name=p.get("name") or (pet.name if pet else "?"), level=p.get("level") or DEFAULT_LEVEL,
@@ -95,21 +96,29 @@ class BattleTracker:
         ps.shield = max(0, int(p.get("shield") or 0))
         ps.energy = p.get("energy")
         ps.extra_types = tuple(p.get("extra_types") or ())
-        ps.skills = [int(x) for x in (p.get("skills") or [])][:4]
+        # 敌方技能槽绝不由进场/状态包预填，只记录本局实际释放过的主动技能
+        ps.skills = [int(x) for x in (p.get("skills") or [])][:4] if side == "my" else []
         stats = p.get("stats") or []
         if len(stats) >= 6 and all(isinstance(x, (int, float)) and x > 0 for x in stats[:6]):
             ps.known = dict(zip(_STAT_ORDER, (int(x) for x in stats[:6])))
             ps.max_hp = ps.max_hp or ps.known["hp"]
             ps.cur_hp = ps.cur_hp or ps.max_hp
         if side == "enemy":
-            self._init_ranges(ps)
+            self._init_ranges(ps, observed_hp=observed_hp)
         if ps.pet and ps.max_hp:
             ps.hp_hint = st.hp_nature_hint(ps.pet.race["hp"], ps.max_hp)
         return ps
 
-    def _init_ranges(self, ps: PetState) -> None:
+    def _init_ranges(self, ps: PetState, *, observed_hp: bool = True) -> None:
         if not ps.pet or ps.known:
             return
+        if (ps.level or DEFAULT_LEVEL) == DEFAULT_LEVEL:
+            ps.estimator = st.NatureEstimator(ps.pet.race)
+            if observed_hp and ps.max_hp:
+                ps.estimator.observe_max_hp(ps.max_hp)
+            ps.ranges = ps.estimator.ranges()
+            return
+        ps.estimator = None
         for k in STATS:
             if k == "hp":
                 continue
@@ -205,7 +214,7 @@ class BattleTracker:
         with self.lock:
             while len(self.team[side]) <= idx:
                 self.team[side].append(PetState(side, len(self.team[side])))
-            ps = self._pet_state(side, {"pet_id": pet.id, "name": pet.name, "types": pet.types}, idx)
+            ps = self._pet_state(side, {"pet_id": pet.id, "name": pet.name, "types": pet.types}, idx, observed_hp=False)
             if not ps.max_hp:
                 ps.max_hp = st.calc_stat("hp", pet.race["hp"], 60, 1.0)
                 ps.cur_hp = ps.max_hp
@@ -223,12 +232,16 @@ class BattleTracker:
             ps = self.team[side][idx]
             if not ps.pet:
                 return
-            from .constants import nature_multiplier
-            for k in STATS:
-                if k == "hp":
-                    continue
-                m = nature_multiplier(nature_id, k)
-                ps.ranges[k] = [st.calc_stat(k, ps.pet.race[k], 0, m), st.calc_stat(k, ps.pet.race[k], 60, m)]
+            if ps.estimator is not None:
+                ps.estimator.set_nature(nature_id)
+                ps.ranges = ps.estimator.ranges()
+            else:
+                from .constants import nature_multiplier
+                for k in STATS:
+                    if k == "hp":
+                        continue
+                    m = nature_multiplier(nature_id, k)
+                    ps.ranges[k] = [st.calc_stat(k, ps.pet.race[k], 0, m), st.calc_stat(k, ps.pet.race[k], 60, m)]
             self.version += 1
 
     # ------------------------------------------------------------ 事件
@@ -350,6 +363,9 @@ class BattleTracker:
                 ps.max_hp = int(ev["max_hp"])
                 if ps.pet:
                     ps.hp_hint = st.hp_nature_hint(ps.pet.race["hp"], ps.max_hp)
+                    if side == "enemy" and ps.estimator is not None:
+                        if ps.estimator.observe_max_hp(ps.max_hp):
+                            ps.ranges = ps.estimator.ranges()
             if ev.get("current_hp") is not None:
                 ps.cur_hp = int(ev["current_hp"])
                 ps.alive = ps.cur_hp > 0
@@ -380,12 +396,16 @@ class BattleTracker:
 
     def _on_skills_update(self, ev: dict) -> None:
         side, slot = ev["side"], ev.get("slot")
-        ps = self._get(side, slot, None) if slot is not None else self.active_pet(side)
+        if side != "my":
+            return  # 敌方未释放技能绝不写入已确认技能槽
+        ps, _ = self._resolve_pet(side, slot)
         if ps and ev.get("skills"):
             ps.skills = [int(x) for x in ev["skills"]][:4]
 
     def _on_skill_pos_change(self, ev: dict) -> None:
         side, slot = ev["side"], ev.get("slot")
+        if side != "my":
+            return  # 敌方技能槽只展示已释放暴露技能，不做预填/重排
         ps, _ = self._resolve_pet(side, slot)
         if not ps or not ps.skills:
             return
@@ -442,7 +462,9 @@ class BattleTracker:
 
     def _on_skill_replace(self, ev: dict) -> None:
         side, slot = ev["side"], ev.get("slot")
-        ps = self._get(side, slot, None) if slot is not None else self.active_pet(side)
+        if side != "my":
+            return  # 敌方技能状态/耗能刷新包绝不泄漏未释放技能为“已确定”
+        ps, _ = self._resolve_pet(side, slot)
         new_sid = ev.get("new_skill_id")
         if not ps or not new_sid:
             return
@@ -504,7 +526,9 @@ class BattleTracker:
         if ps and sk:
             if sk.element:
                 self.round_elements.add(sk.element)
-            if side == "enemy" and sk.priority >= 4 and sk.id not in ps.skills and len(ps.skills) < 4:
+            # 仅在敌方实际施放常规携带技能（排除 <100万 被动特性与 770xxxx 愿力大招）时写入已暴露 4 技能槽
+            is_regular_slot_skill = (sk.id >= 1_000_000 and not (7_700_000 <= sk.id < 7_800_000) and sk.priority >= 4)
+            if side == "enemy" and is_regular_slot_skill and sk.id not in ps.skills and len(ps.skills) < 4:
                 ps.skills.append(sk.id)
             if self._is_defense_skill(sk):
                 self.defending.add(side)
@@ -695,15 +719,30 @@ class BattleTracker:
         first_side = self.casts[0][0]
         return True if first_side == att_side else False
 
+    _UNMODELED_BUFF_KEYWORDS = ("伤害", "威力", "物攻", "魔攻", "双攻", "物防", "魔防", "双防", "防御", "减伤", "增伤", "易伤", "克制", "暴击", "全属性")
+
+    def _has_unmodeled_combat_buff(self, ps: PetState) -> bool:
+        """检查精灵是否带有未建模的战斗增减伤/属性 Buff（存在时跳过反推以免误收窄性格与个体）。"""
+        for bid in ps.buffs:
+            b = self.db.buffs.get(int(bid))
+            if not b or b.get("mods"):
+                continue
+            desc = b.get("desc") or ""
+            if desc and any(kw in desc for kw in self._UNMODELED_BUFF_KEYWORDS):
+                return True
+        return False
+
     def _narrow(self, att: PetState, tgt: PetState, sk, observed: int, *, dam_type: int | None = None) -> None:
         acted_first = self._observed_acted_first(att.side)
         move_elem, opts, te = self._opts_with_traits(att, tgt, sk, acted_first=acted_first, dam_type=dam_type)
         at = att.pet.trait_id if att.pet else 0
         dt = tgt.pet.trait_id if tgt.pet else 0
-        # 依赖无法观测条件，或依赖先后手但本回合先后手未知，或免疫特性时跳过反推
+        # 依赖无法观测条件，或依赖先后手但本回合先后手未知，或免疫特性，或存在未建模战斗 Buff 时跳过反推
         if te.uncertain_for_narrow or te.def_indep_mult == 0.0:
             return
         if trt.is_order_dependent(at, dt) and acted_first is None:
+            return
+        if self._has_unmodeled_combat_buff(att) or self._has_unmodeled_combat_buff(tgt):
             return
         # 自适应技能若无协议 dam_type 且攻方双攻区间重叠，跳过反推以免误判物/魔防
         if sk.category == "adaptive" and dam_type not in (2, 3):
@@ -717,16 +756,32 @@ class BattleTracker:
         (alo, ahi, aexact), (dlo, dhi, dexact) = self._atk_def(att, tgt, sk, dam_type=dam_type)
         if att.side == "my" and tgt.side == "enemy" and aexact and not dexact:
             key = "physicalDefense" if phys else "magicalDefense"
-            r = dmg.narrow_defense(observed, alo, sk.power, eff, stab, opts, dlo, dhi)
-            if r:
-                tgt.ranges[key] = [r[0], r[1]]
-                tgt.notes.append(f"{sk.name}{observed}→{'物防' if phys else '魔防'}{r[0]}-{r[1]}")
+            if tgt.estimator is not None:
+                cands = tgt.estimator.possible_values(key)
+                ok_vals = {d for d in cands if dmg.damage(alo, d, sk.power, eff, stab, opts)["min"] == observed}
+                if ok_vals and tgt.estimator.observe_stat_values(key, ok_vals):
+                    tgt.ranges = tgt.estimator.ranges()
+                    nlo, nhi = tgt.ranges[key]
+                    tgt.notes.append(f"{sk.name}{observed}→{'物防' if phys else '魔防'}{nlo}-{nhi}")
+            else:
+                r = dmg.narrow_defense(observed, alo, sk.power, eff, stab, opts, dlo, dhi)
+                if r:
+                    tgt.ranges[key] = [r[0], r[1]]
+                    tgt.notes.append(f"{sk.name}{observed}→{'物防' if phys else '魔防'}{r[0]}-{r[1]}")
         elif att.side == "enemy" and tgt.side == "my" and dexact and not aexact:
             key = "physicalAttack" if phys else "magicalAttack"
-            r = dmg.narrow_attack(observed, dlo, sk.power, eff, stab, opts, alo, ahi)
-            if r:
-                att.ranges[key] = [r[0], r[1]]
-                att.notes.append(f"{sk.name}{observed}→{'物攻' if phys else '魔攻'}{r[0]}-{r[1]}")
+            if att.estimator is not None:
+                cands = att.estimator.possible_values(key)
+                ok_vals = {a for a in cands if dmg.damage(a, dlo, sk.power, eff, stab, opts)["min"] == observed}
+                if ok_vals and att.estimator.observe_stat_values(key, ok_vals):
+                    att.ranges = att.estimator.ranges()
+                    nlo, nhi = att.ranges[key]
+                    att.notes.append(f"{sk.name}{observed}→{'物攻' if phys else '魔攻'}{nlo}-{nhi}")
+            else:
+                r = dmg.narrow_attack(observed, dlo, sk.power, eff, stab, opts, alo, ahi)
+                if r:
+                    att.ranges[key] = [r[0], r[1]]
+                    att.notes.append(f"{sk.name}{observed}→{'物攻' if phys else '魔攻'}{r[0]}-{r[1]}")
 
     def _effective_speed(self, ps: PetState) -> tuple:
         lo, hi, ex = self._stat_value(ps, "speed")
@@ -749,17 +804,29 @@ class BattleTracker:
             return
         my_lo, my_hi = self._effective_speed(me)
         my_spd = my_lo
-        lo, hi = en.ranges.get("speed", [0, 99999])
         f = dmg.percent_factor(self._buff_pct(en, "speedPercent"))
         flat = self._buff_pct(en, "speedFlat")
-        if s1 == "enemy":  # 敌方先出手 → 敌速 ≥ 我速（同速随机，保守取等号）
-            lo = max(lo, math.ceil((my_spd - flat) / f))
-            en.notes.append(f"先手于我方 → 速度≥{my_spd}")
+        if en.estimator is not None:
+            cands = en.estimator.possible_values("speed")
+            if s1 == "enemy":
+                ok_spds = {v for v in cands if int(v * f + flat) >= my_spd}
+                note_txt = f"先手于我方 → 速度≥{my_spd}"
+            else:
+                ok_spds = {v for v in cands if int(v * f + flat) <= my_spd}
+                note_txt = f"后手于我方 → 速度≤{my_spd}"
+            if ok_spds and en.estimator.observe_stat_values("speed", ok_spds):
+                en.ranges = en.estimator.ranges()
+                en.notes.append(note_txt)
         else:
-            hi = min(hi, math.floor((my_spd - flat) / f))
-            en.notes.append(f"后手于我方 → 速度≤{my_spd}")
-        if lo <= hi:
-            en.ranges["speed"] = [lo, hi]
+            lo, hi = en.ranges.get("speed", [0, 99999])
+            if s1 == "enemy":  # 敌方先出手 → 敌速 ≥ 我速（同速随机，保守取等号）
+                lo = max(lo, math.ceil((my_spd - flat) / f))
+                en.notes.append(f"先手于我方 → 速度≥{my_spd}")
+            else:
+                hi = min(hi, math.floor((my_spd - flat) / f))
+                en.notes.append(f"后手于我方 → 速度≤{my_spd}")
+            if lo <= hi:
+                en.ranges["speed"] = [lo, hi]
         self._speed_done_round = self.round
 
     # ------------------------------------------------------------ 快照
@@ -825,13 +892,24 @@ class BattleTracker:
             return None
         tr_sk = self.db.get_trait(ps.pet.trait_id) if ps.pet else None
         all_types = self._pet_types(ps)
+        # 过滤掉游戏内部无名引擎 Buff（name 为空串的占位/检测 Buff 不上 HUD 展示）
+        visible_buffs = []
+        for b, n in ps.buffs.items():
+            bname = (self.db.buff_name(b) or "").strip()
+            if not bname:
+                continue
+            visible_buffs.append({"id": b, "name": bname, "n": n, "scope": self._buff_scope(b)})
+        nature_tag, nature_tip = ("", "")
+        if ps.estimator is not None:
+            usage_nats = self.db.pet_usage(ps.pet_id)["natures"] if ps.pet_id is not None else []
+            nature_tag, nature_tip = ps.estimator.summary(usage_nats)
         v = {"idx": idx, "name": ps.name, "pet_id": ps.pet_id, "types": list(all_types), "level": ps.level,
              "hp": ps.cur_hp, "max_hp": ps.max_hp, "shield": ps.shield, "energy": ps.energy, "alive": ps.alive, "active": active,
-             "buffs": [{"id": b, "name": self.db.buff_name(b), "n": n, "scope": self._buff_scope(b)}
-                       for b, n in ps.buffs.items()],
+             "buffs": visible_buffs,
              "trait_name": tr_sk.name if tr_sk else "",
              "trait_desc": tr_sk.desc if tr_sk else "",
-             "hp_hint": ps.hp_hint, "notes": ps.notes[-3:], "skills": list(ps.skills)}
+             "hp_hint": ps.hp_hint, "nature_tag": nature_tag, "nature_tip": nature_tip,
+             "notes": ps.notes[-3:], "skills": list(ps.skills)}
         if ps.pet or all_types:
             v["weak"] = [(e, m) for e, m in self.db.weaknesses(all_types)][:5]
         return v
