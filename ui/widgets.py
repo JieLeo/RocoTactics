@@ -193,7 +193,11 @@ class RosterStrip(QWidget):
             frac = (pet["hp"] / pet["max_hp"]) if pet.get("max_hp") else 1
             mark = "✖" if not pet["alive"] else f'{round(frac * 100)}%'
             b.setText(f'{pet["name"]} {mark}')
-            b.setObjectName("active" if pet["active"] else "")
+            want = "active" if pet["active"] else ""
+            if b.objectName() != want:
+                b.setObjectName(want)
+                b.style().unpolish(b)
+                b.style().polish(b)
             col = "#666a73" if not pet["alive"] else "#e8ecf3"
             b.setStyleSheet(f"color:{col};font-size:{max(9, self.font_px - 1)}px;padding:0 3px;")
             b.style().unpolish(b)

@@ -9,6 +9,15 @@ ELEMENT_BY_ID = {
 }
 ELEMENTS = ["普通", "草", "火", "水", "光", "地", "冰", "龙", "电", "毒", "虫", "武", "翼", "萌", "幽", "恶", "机械", "幻"]
 
+# 英文属性名 -> 中文属性名（用于 buff_mods.allowedMoveTypes 等校对字段）
+ELEMENT_EN_TO_ZH = {
+    "Normal": "普通", "Common": "普通", "Grass": "草", "Fire": "火", "Water": "水", "Light": "光",
+    "Ground": "地", "Earth": "地", "Stone": "地", "Ice": "冰", "Dragon": "龙", "Electric": "电",
+    "Poison": "毒", "Toxic": "毒", "Bug": "虫", "Insect": "虫", "Fighting": "武", "Fight": "武",
+    "Wing": "翼", "Flying": "翼", "Cute": "萌", "Moe": "萌", "Ghost": "幽", "Demon": "恶",
+    "Dark": "恶", "Mechanic": "机械", "Mechanical": "机械", "Phantom": "幻", "Illusion": "幻",
+}
+
 ELEMENT_COLOR = {
     "普通": "#9aa0a6", "草": "#5cb85c", "火": "#ef6a3a", "水": "#3b9ae1", "光": "#f2c94c",
     "地": "#b08a57", "冰": "#7fd6e8", "龙": "#7a5cf0", "电": "#f5d90a", "毒": "#a45cc9",

@@ -120,7 +120,8 @@ def eval_traits(
             eff.flat_power_bonus += 20.0
             eff.tags.append("共鸣+20")
     elif at == 200267:  # 涂鸦：非本系技能威力+50%
-        if elem not in att.types:
+        att_types = getattr(att, "all_types", att.types)
+        if elem not in att_types:
             eff.effective_power_pct += 50.0
             eff.tags.append("涂鸦+50%")
     elif at == 200120 and elem == "地":  # 冻土：每携带1个冰系技能，地系威力+10%
@@ -163,11 +164,13 @@ def eval_traits(
             eff.dmg_mult_percents.append(25.0)
             eff.tags.append("展翅易伤+25%")
     elif dt == 200268:  # 绝对秩序：受到非敌方系别技能攻击时伤害-50%
-        if elem not in att.types:
+        att_types = getattr(att, "all_types", att.types)
+        if elem not in att_types:
             eff.dmg_mult_percents.append(-50.0)
             eff.tags.append("绝对秩序-50%")
     elif dt == 200286:  # 狂欢开始：受到的克制伤害+25%
-        eff_mult = effectiveness_fn(elem, tgt.types) if effectiveness_fn else db.effectiveness(elem, tgt.types)
+        tgt_types = getattr(tgt, "all_types", tgt.types)
+        eff_mult = effectiveness_fn(elem, tgt_types) if effectiveness_fn else db.effectiveness(elem, tgt_types)
         if eff_mult > 1.0:
             eff.dmg_mult_percents.append(25.0)
             eff.tags.append("狂欢易伤+25%")

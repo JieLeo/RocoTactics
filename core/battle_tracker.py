@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from . import damage as dmg
 from . import stats as st
 from . import traits as trt
-from .constants import DEFAULT_LEVEL, STATS, WEATHER_NAMES
+from .constants import DEFAULT_LEVEL, ELEMENT_EN_TO_ZH, STATS, WEATHER_NAMES
 from .database import Pet, RocoDatabase
 
 # 战斗 stats 列表顺序（属性 ID 1..6）
@@ -40,6 +40,16 @@ class PetState:
     hp_hint: str = ""
     seen_active: bool = False
     notes: list = field(default_factory=list)
+
+    @property
+    def all_types(self) -> tuple:
+        if not self.extra_types:
+            return self.types
+        out = list(self.types)
+        for t in self.extra_types:
+            if t and t not in out:
+                out.append(t)
+        return tuple(out)
 
 
 class BattleTracker:
@@ -118,6 +128,21 @@ class BattleTracker:
             if (slot is not None and p.slot == slot) or (pet_id is not None and p.pet_id == pet_id):
                 return p
         return None
+
+    def _resolve_pet(self, side: str, slot=None) -> tuple[PetState | None, int | None]:
+        """按逻辑 slot 优先定位精灵，其次按列表下标回退，最后回退到当前在场精灵。"""
+        team = self.team[side]
+        if slot is not None:
+            ps = self._get(side, slot, None)
+            if ps is not None:
+                return ps, team.index(ps)
+            if 0 <= int(slot) < len(team):
+                idx = int(slot)
+                return team[idx], idx
+        idx = self.active[side]
+        if idx is not None and 0 <= idx < len(team):
+            return team[idx], idx
+        return None, None
 
     def active_pet(self, side: str) -> PetState | None:
         i = self.active[side]
@@ -226,13 +251,7 @@ class BattleTracker:
 
     @staticmethod
     def _pet_types(ps: PetState) -> tuple:
-        if not ps.extra_types:
-            return ps.types
-        out = list(ps.types)
-        for t in ps.extra_types:
-            if t and t not in out:
-                out.append(t)
-        return tuple(out)
+        return ps.all_types
 
     @staticmethod
     def _format_weather(raw) -> tuple[int, str]:
@@ -367,26 +386,58 @@ class BattleTracker:
 
     def _on_skill_pos_change(self, ev: dict) -> None:
         side, slot = ev["side"], ev.get("slot")
-        ps = self._get(side, slot, None) if slot is not None else self.active_pet(side)
+        ps, _ = self._resolve_pet(side, slot)
         if not ps or not ps.skills:
             return
+        moves = ev.get("moves") or []
+        if not moves:
+            return
         arr = list(ps.skills)
-        # 按 1-based 或 0-based 槽位更新顺序
-        for mv in (ev.get("moves") or []):
-            sid = mv.get("skill_id")
-            new_p = mv.get("new_pos")
-            if new_p is None:
-                continue
-            idx = int(new_p) - 1 if int(new_p) >= 1 else int(new_p)
-            if not (0 <= idx < 4):
-                continue
-            while len(arr) <= idx:
-                arr.append(0)
-            if sid and sid in arr:
-                old_i = arr.index(sid)
-                arr[old_i], arr[idx] = arr[idx], arr[old_i]
-            elif sid:
-                arr[idx] = int(sid)
+        # 多条重排（如 SHUFFLE_POS / 成对交换）按目标位置一次性落位，避免逐条交换的顺序依赖
+        if len(moves) > 1:
+            target = list(arr)
+            while len(target) < 4:
+                target.append(0)
+            placed_ids: set[int] = set()
+            placed_idx: set[int] = set()
+            for mv in moves:
+                sid = mv.get("skill_id")
+                new_p = mv.get("new_pos")
+                if not sid or new_p is None:
+                    continue
+                idx = int(new_p) - 1 if int(new_p) >= 1 else int(new_p)
+                if 0 <= idx < 4:
+                    target[idx] = int(sid)
+                    placed_ids.add(int(sid))
+                    placed_idx.add(idx)
+            # 保留未在 moves 中出现的旧技能到剩余空位
+            rem = [s for s in arr if s not in placed_ids]
+            ri = 0
+            for i in range(4):
+                if i not in placed_idx:
+                    if target[i] in placed_ids:
+                        target[i] = rem[ri] if ri < len(rem) else 0
+                        if ri < len(rem):
+                            ri += 1
+            ps.skills = [x for x in target if x][:4]
+            return
+
+        # 单条移动：与目标槽位互换
+        mv = moves[0]
+        sid = mv.get("skill_id")
+        new_p = mv.get("new_pos")
+        if new_p is None:
+            return
+        idx = int(new_p) - 1 if int(new_p) >= 1 else int(new_p)
+        if not (0 <= idx < 4):
+            return
+        while len(arr) <= idx:
+            arr.append(0)
+        if sid and sid in arr:
+            old_i = arr.index(sid)
+            arr[old_i], arr[idx] = arr[idx], arr[old_i]
+        elif sid:
+            arr[idx] = int(sid)
         ps.skills = [x for x in arr if x][:4]
 
     def _on_skill_replace(self, ev: dict) -> None:
@@ -438,12 +489,13 @@ class BattleTracker:
         is_interupt = bool(ev.get("is_interupt"))
         perform_type = ev.get("perform_type")  # 1=SPT_ACTIVE, 2=SPT_PASSIVE, 3=SPT_COUNTER
         is_non_active = is_preplay or (perform_type in (2, 3))
-        if not is_non_active and slot is not None and 0 <= slot < len(self.team[side]):
-            self.active[side] = slot
-            self.team[side][slot].seen_active = True
+        ps, idx = self._resolve_pet(side, slot)
+        if not is_non_active and idx is not None and idx != self.active[side]:
+            # 若漏掉换宠包而由主动技能发现新上场精灵，走 set_active 触发三类 Buff 生命周期
+            self.set_active(side, idx)
+        elif not is_non_active and ps is not None:
+            ps.seen_active = True
         sk = self.db.get_skill(ev.get("skill_id"))
-        ps = (self.team[side][slot] if (slot is not None and 0 <= slot < len(self.team[side]))
-              else self.active_pet(side))
         if ev.get("energy_after") is not None and ps:
             ps.energy = int(ev["energy_after"])
         if is_non_active or is_interupt:
@@ -464,7 +516,7 @@ class BattleTracker:
 
     def _on_effect_apply(self, ev: dict) -> None:
         side, slot = ev["side"], ev.get("slot")
-        ps = self.team[side][slot] if (slot is not None and 0 <= slot < len(self.team[side])) else self.active_pet(side)
+        ps, _ = self._resolve_pet(side, slot)
         bid = ev.get("effect_id")
         if bid and ev.get("is_area"):
             self.area_buff_ids.add(int(bid))
@@ -480,7 +532,7 @@ class BattleTracker:
 
     def _on_effect_remove(self, ev: dict) -> None:
         side, slot = ev["side"], ev.get("slot")
-        ps = self.team[side][slot] if (slot is not None and 0 <= slot < len(self.team[side])) else self.active_pet(side)
+        ps, _ = self._resolve_pet(side, slot)
         if ps:
             ps.buffs.pop(ev.get("effect_id"), None)
 
@@ -489,10 +541,8 @@ class BattleTracker:
         att_side = ev.get("attacker_side") or ("my" if target_side == "enemy" else "enemy")
         tslot, aslot = ev.get("target_slot"), ev.get("attacker_slot")
         # 不再因伤害强行切换在场宠（防止后排波及/反伤把后排切到前台）
-        tgt = (self.team[target_side][tslot] if (tslot is not None and 0 <= tslot < len(self.team[target_side]))
-               else self.active_pet(target_side))
-        att = (self.team[att_side][aslot] if (aslot is not None and 0 <= aslot < len(self.team[att_side]))
-               else self.active_pet(att_side))
+        tgt, _ = self._resolve_pet(target_side, tslot)
+        att, _ = self._resolve_pet(att_side, aslot)
         d = ev.get("damage")
         hp_after = ev.get("hp_after")
         shield_after = ev.get("shield_after")
@@ -520,14 +570,14 @@ class BattleTracker:
             and (hp_after is None or int(hp_after) > 0)
         )
         if can_narrow:
-            self._narrow(att, tgt, sk, int(d))
+            self._narrow(att, tgt, sk, int(d), dam_type=ev.get("dam_type"))
         tag = " 暴击" if ev.get("is_critical") else (" 护盾" if ev.get("has_shield") else (" 斩杀" if ev.get("execution") else ""))
         self._note(f"{'我方' if att_side == 'my' else '敌方'}{att.name if att else ''} 对 {tgt.name if tgt else ''} 造成 {d}{tag} 伤害")
 
     def _on_defeat(self, ev: dict) -> None:
         side, slot = ev["side"], ev.get("slot")
         dead_type = int(ev.get("dead_type") or 0)
-        ps = self.team[side][slot] if (slot is not None and 0 <= slot < len(self.team[side])) else self.active_pet(side)
+        ps, _ = self._resolve_pet(side, slot)
         if dead_type == 3:
             # BLOW_AWAY=3 为吹飞离场，并非阵亡
             if ps:
@@ -545,15 +595,26 @@ class BattleTracker:
         self._note("战斗结束 " + str(ev.get("result") or ""))
 
     # ------------------------------------------------------------ 推算
-    def _buff_pct(self, ps: PetState, key: str) -> float:
+    def _buff_pct(self, ps: PetState, key: str, *, move_element: str | None = None) -> float:
         total = 0.0
         for bid, n in ps.buffs.items():
-            v = self.db.buff_mods(bid).get(key)
+            mods = self.db.buff_mods(bid)
+            if move_element is not None:
+                allowed = mods.get("allowedMoveTypes")
+                if allowed:
+                    allowed_zh = {ELEMENT_EN_TO_ZH.get(str(x), str(x)) for x in allowed}
+                    if move_element not in allowed_zh:
+                        continue
+            v = mods.get(key)
             if isinstance(v, (int, float)):
                 total += v * max(1, int(n))
         return total
 
-    def _is_physical(self, att: PetState, sk) -> bool:
+    def _is_physical(self, att: PetState, sk, dam_type: int | None = None) -> bool:
+        if dam_type == 2:  # DT_PHY
+            return True
+        if dam_type == 3:  # DT_SPC
+            return False
         if sk.category == "physical":
             return True
         if sk.category == "magical":
@@ -576,8 +637,16 @@ class BattleTracker:
             return v, v, False
         return 100, 100, False
 
-    def _opts_with_traits(self, att: PetState, tgt: PetState, sk, *, acted_first: bool | None = None) -> tuple[str, dict, trt.TraitEffect]:
-        phys = self._is_physical(att, sk)
+    def _opts_with_traits(
+        self,
+        att: PetState,
+        tgt: PetState,
+        sk,
+        *,
+        acted_first: bool | None = None,
+        dam_type: int | None = None,
+    ) -> tuple[str, dict, trt.TraitEffect]:
+        phys = self._is_physical(att, sk, dam_type=dam_type)
         atk_mod = self._buff_pct(att, "phyAtkPercent" if phys else "magAtkPercent")
         def_mod = self._buff_pct(tgt, "phyDefPercent" if phys else "magDefPercent")
         te = trt.eval_traits(
@@ -597,11 +666,11 @@ class BattleTracker:
             "attackerLevel": att.level or DEFAULT_LEVEL,
             "attackModifierPercent": atk_mod,
             "defenseModifierPercent": def_mod,
-            "flatPowerBonus": self._buff_pct(att, "flatPowerBonus") + te.flat_power_bonus,
+            "flatPowerBonus": self._buff_pct(att, "flatPowerBonus", move_element=te.move_element) + te.flat_power_bonus,
         }
         if te.effective_power_pct:
             o["effectivePowerPercent"] = te.effective_power_pct
-        pp = self._buff_pct(att, "powerPercent")
+        pp = self._buff_pct(att, "powerPercent", move_element=te.move_element)
         tk = self._buff_pct(tgt, "damageTakenPercent")
         steps = [x for x in (pp, tk, *te.dmg_mult_percents) if x]
         if steps:
@@ -614,8 +683,8 @@ class BattleTracker:
         _, o, _ = self._opts_with_traits(att, tgt, sk, acted_first=None)
         return o
 
-    def _atk_def(self, att, tgt, sk):
-        phys = self._is_physical(att, sk)
+    def _atk_def(self, att, tgt, sk, dam_type: int | None = None):
+        phys = self._is_physical(att, sk, dam_type=dam_type)
         a = self._stat_value(att, "physicalAttack" if phys else "magicalAttack")
         d = self._stat_value(tgt, "physicalDefense" if phys else "magicalDefense")
         return a, d
@@ -626,9 +695,9 @@ class BattleTracker:
         first_side = self.casts[0][0]
         return True if first_side == att_side else False
 
-    def _narrow(self, att: PetState, tgt: PetState, sk, observed: int) -> None:
+    def _narrow(self, att: PetState, tgt: PetState, sk, observed: int, *, dam_type: int | None = None) -> None:
         acted_first = self._observed_acted_first(att.side)
-        move_elem, opts, te = self._opts_with_traits(att, tgt, sk, acted_first=acted_first)
+        move_elem, opts, te = self._opts_with_traits(att, tgt, sk, acted_first=acted_first, dam_type=dam_type)
         at = att.pet.trait_id if att.pet else 0
         dt = tgt.pet.trait_id if tgt.pet else 0
         # 依赖无法观测条件，或依赖先后手但本回合先后手未知，或免疫特性时跳过反推
@@ -636,17 +705,23 @@ class BattleTracker:
             return
         if trt.is_order_dependent(at, dt) and acted_first is None:
             return
+        # 自适应技能若无协议 dam_type 且攻方双攻区间重叠，跳过反推以免误判物/魔防
+        if sk.category == "adaptive" and dam_type not in (2, 3):
+            p_lo, p_hi, _ = self._stat_value(att, "physicalAttack")
+            m_lo, m_hi, _ = self._stat_value(att, "magicalAttack")
+            if p_hi >= m_lo and m_hi >= p_lo:
+                return
         eff = self.db.effectiveness(move_elem, self._pet_types(tgt))
         stab = move_elem in self._pet_types(att)
-        phys = self._is_physical(att, sk)
-        (alo, ahi, aexact), (dlo, dhi, dexact) = self._atk_def(att, tgt, sk)
-        if att.side == "my" and tgt.side == "enemy" and not dexact:
+        phys = self._is_physical(att, sk, dam_type=dam_type)
+        (alo, ahi, aexact), (dlo, dhi, dexact) = self._atk_def(att, tgt, sk, dam_type=dam_type)
+        if att.side == "my" and tgt.side == "enemy" and aexact and not dexact:
             key = "physicalDefense" if phys else "magicalDefense"
             r = dmg.narrow_defense(observed, alo, sk.power, eff, stab, opts, dlo, dhi)
             if r:
                 tgt.ranges[key] = [r[0], r[1]]
                 tgt.notes.append(f"{sk.name}{observed}→{'物防' if phys else '魔防'}{r[0]}-{r[1]}")
-        elif att.side == "enemy" and tgt.side == "my" and not aexact:
+        elif att.side == "enemy" and tgt.side == "my" and dexact and not aexact:
             key = "physicalAttack" if phys else "magicalAttack"
             r = dmg.narrow_attack(observed, dlo, sk.power, eff, stab, opts, alo, ahi)
             if r:

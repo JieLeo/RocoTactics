@@ -120,7 +120,7 @@ def save_update_config(cfg: dict, cfg_path: Path | str | None = None) -> None:
 
 def db_summary(db_path: Path | str | None = None) -> dict:
     target = Path(db_path) if db_path else paths.db_path()
-    db = sqlite3.connect(str(target))
+    db = sqlite3.connect(str(target), timeout=15.0)
     try:
         counts = {
             t: db.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
@@ -348,7 +348,7 @@ def _apply_tables_to_lite_db(
 ) -> dict[str, int]:
     """将解码后的基础表原子增量写入 roco_lite.sqlite。"""
     target = Path(db_path) if db_path else paths.db_path()
-    db = sqlite3.connect(str(target))
+    db = sqlite3.connect(str(target), timeout=15.0)
     res = {"pets": 0, "skills": 0, "buffs": 0}
     try:
         db.execute("BEGIN")
@@ -502,8 +502,15 @@ def import_authority_dir(auth_dir: Path | str, db_path: Path | str | None = None
 # all.pb -> rkpp_data.sqlite proto_schema / pb_message / opcode 同步
 # ---------------------------------------------------------------------------
 
-def _short_pb_type(type_name: str) -> str:
-    return type_name.rsplit(".", 1)[-1] if type_name else ""
+def _qual_pb_type(type_name: str, known_pkgs: set[str]) -> str:
+    """将 `.Next.BattleDeadInfo.DeadType` 规范化为 `BattleDeadInfo.DeadType`（仅剥离包名前缀）。"""
+    if not type_name:
+        return ""
+    s = type_name.lstrip(".")
+    for pkg in sorted(known_pkgs, key=len, reverse=True):
+        if pkg and s.startswith(pkg + "."):
+            return s[len(pkg) + 1:]
+    return s
 
 
 def build_proto_schema_from_fds(fds_bytes: bytes) -> dict[str, Any]:
@@ -513,24 +520,30 @@ def build_proto_schema_from_fds(fds_bytes: bytes) -> dict[str, Any]:
     fds = descriptor_pb2.FileDescriptorSet()
     fds.ParseFromString(fds_bytes)
 
+    known_pkgs = {fd.package for fd in fds.file if fd.package}
     messages: dict[str, dict[str, Any]] = {}
     enums: dict[str, dict[str, Any]] = {}
     pb_messages: dict[str, dict[str, Any]] = {}
     zone_opcodes: dict[int, str] = {}
 
-    def _walk_enum(ed, prefix: str, pkg: str, pfile: str) -> None:
+    def _walk_enum(ed, prefix: str, qual_prefix: str, pkg: str, pfile: str) -> None:
         full = f"{prefix}.{ed.name}" if prefix else f".{ed.name}"
+        qual = f"{qual_prefix}.{ed.name}" if qual_prefix else ed.name
         vals = {str(v.number): v.name for v in ed.value}
-        enums[ed.name] = {
+        e_obj = {
             "values": vals,
             "meta": {"source_full_name": full, "proto_file": pfile, "package": pkg},
         }
+        enums[qual] = e_obj
+        if qual != ed.name:
+            enums.setdefault(ed.name, e_obj)
         if ed.name == "ZoneSvrCmd":
             for v in ed.value:
                 zone_opcodes[int(v.number)] = v.name
 
-    def _walk_msg(md, prefix: str, parent_name: str, pkg: str, pfile: str) -> None:
+    def _walk_msg(md, prefix: str, qual_prefix: str, parent_name: str, pkg: str, pfile: str) -> None:
         full = f"{prefix}.{md.name}" if prefix else f".{md.name}"
+        qual = f"{qual_prefix}.{md.name}" if qual_prefix else md.name
         fields_dict: dict[str, dict[str, Any]] = {}
         for f in md.field:
             tname, wire = _PB_TYPE_INFO.get(f.type, ("uint64", 0))
@@ -538,14 +551,14 @@ def build_proto_schema_from_fds(fds_bytes: bytes) -> dict[str, Any]:
             if f.label == descriptor_pb2.FieldDescriptorProto.LABEL_REPEATED:
                 entry["repeated"] = True
             if f.type == descriptor_pb2.FieldDescriptorProto.TYPE_MESSAGE:
-                entry["type"] = _short_pb_type(f.type_name)
+                entry["type"] = _qual_pb_type(f.type_name, known_pkgs)
                 entry["message"] = True
             elif f.type == descriptor_pb2.FieldDescriptorProto.TYPE_ENUM:
-                entry["type"] = _short_pb_type(f.type_name)
+                entry["type"] = _qual_pb_type(f.type_name, known_pkgs)
                 entry["enum"] = True
             fields_dict[str(f.number)] = entry
 
-        messages[md.name] = {
+        m_obj = {
             "meta": {
                 "parent": parent_name or "-",
                 "opcode": "-",
@@ -555,25 +568,28 @@ def build_proto_schema_from_fds(fds_bytes: bytes) -> dict[str, Any]:
             },
             "fields": fields_dict,
         }
+        messages[qual] = m_obj
+        if qual != md.name:
+            messages.setdefault(md.name, m_obj)
         pb_messages[full] = {
             "full_name": full.lstrip("."),
-            "name": md.name,
+            "name": qual,
             "package": pkg,
             "proto_file": pfile,
         }
         for ne in md.enum_type:
-            _walk_enum(ne, full, pkg, pfile)
+            _walk_enum(ne, full, qual, pkg, pfile)
         for nm in md.nested_type:
-            _walk_msg(nm, full, md.name, pkg, pfile)
+            _walk_msg(nm, full, qual, qual, pkg, pfile)
 
     for fd in fds.file:
         pkg = fd.package or ""
         pfile = fd.name or ""
         prefix = f".{pkg}" if pkg else ""
         for ed in fd.enum_type:
-            _walk_enum(ed, prefix, pkg, pfile)
+            _walk_enum(ed, prefix, "", pkg, pfile)
         for md in fd.message_type:
-            _walk_msg(md, prefix, "-", pkg, pfile)
+            _walk_msg(md, prefix, "", "-", pkg, pfile)
 
     proto_schema = {
         "_generated_by": "RocoTactics.updater",
@@ -628,7 +644,7 @@ def sync_rkpp_database(
         ("special_move", "SPECIAL_MOVE_CONF"),
     ]
 
-    db = sqlite3.connect(str(target))
+    db = sqlite3.connect(str(target), timeout=15.0)
     try:
         db.execute("BEGIN")
         for kind, tname in kind_mapping:
@@ -946,7 +962,7 @@ def fetch_pvp_usage_api(
 ) -> dict:
     """从在线 PvP 统计接口拉取最新配招/性格使用率并增量写入数据库。"""
     target = Path(db_path) if db_path else paths.db_path()
-    db = sqlite3.connect(str(target))
+    db = sqlite3.connect(str(target), timeout=15.0)
     try:
         if pet_ids is None:
             pet_ids = [r[0] for r in db.execute("SELECT pet_id FROM pvp_usage ORDER BY pet_id")]

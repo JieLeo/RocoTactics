@@ -121,3 +121,39 @@ def test_switch_buff_three_category_lifecycle():
     scopes = {b["id"]: b["scope"] for b in tr.snapshot()["my"]["buffs"]}
     assert scopes[20580010] == "persist"
     assert scopes[20230020] == "area"
+
+
+def test_self_audit_buff_allowed_types_shuffle_and_missed_switch():
+    tr = BattleTracker(db)
+    p0 = db.find_pet("火神")
+    p1 = db.find_pet("岚鸟")
+    tr.set_pet("my", 0, p0)
+    tr.set_pet("my", 1, p1)
+    tr.set_pet("enemy", 0, p1)
+    tr.set_active("my", 0)
+
+    # 1) 拨浪鼓 (20230790): 仅毒系/萌系威力+10，火系技能不应触发
+    tr.on_event({"kind": "effect_apply", "side": "my", "slot": 0, "effect_id": 20230790, "stack": 1})
+    assert tr._buff_pct(tr.team["my"][0], "flatPowerBonus", move_element="火") == 0.0
+    assert tr._buff_pct(tr.team["my"][0], "flatPowerBonus", move_element="毒") == 10.0
+    assert tr._buff_pct(tr.team["my"][0], "flatPowerBonus", move_element="萌") == 10.0
+
+    # 2) 多技能批量洗牌重排（SHUFFLE_POS）
+    tr.team["my"][0].skills = [101, 102, 103, 104]
+    tr.on_event({
+        "kind": "skill_pos_change", "side": "my", "slot": 0,
+        "moves": [
+            {"skill_id": 101, "old_pos": 1, "new_pos": 3},
+            {"skill_id": 102, "old_pos": 2, "new_pos": 1},
+            {"skill_id": 103, "old_pos": 3, "new_pos": 4},
+            {"skill_id": 104, "old_pos": 4, "new_pos": 2},
+        ],
+    })
+    assert tr.team["my"][0].skills == [102, 104, 101, 103]
+
+    # 3) 漏掉换宠包而由后排主动出招发现切宠时，同样应触发三类 Buff 生命周期
+    tr.team["my"][0].buffs = {20010010: 1, 20580010: 1, 20230020: 1}
+    tr.on_event({"kind": "skill_cast", "side": "my", "slot": 1, "skill_id": 7040370, "perform_type": 1})
+    assert tr.active["my"] == 1
+    assert tr.team["my"][0].buffs == {20580010: 1}
+    assert tr.team["my"][1].buffs.get(20230020) == 1

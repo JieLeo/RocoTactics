@@ -164,6 +164,10 @@ def test_build_proto_schema_from_embedded_all_pb():
     assert len(ps["messages"]) > 3000
     assert len(ps["enums"]) > 900
     assert "ZoneLoginRsp" in ps["messages"]
+    assert "BattleDeadInfo.DeadType" in ps["enums"]
+    assert "SkillPosInfo.PosChangeType" in ps["enums"]
+    assert "BattleBloodPetSkill.SkillInfo" in ps["messages"]
+    assert ps["messages"]["BattleDeadInfo"]["fields"]["3"]["type"] == "BattleDeadInfo.DeadType"
     assert ps["messages"]["ZoneLoginRsp"]["fields"]["1"]["name"] == "ret_info"
     assert ps["messages"]["ZoneLoginRsp"]["fields"]["1"]["message"] is True
     assert len(built["zone_opcodes"]) > 1000
