@@ -1,0 +1,32 @@
+# Python / test caches
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.venv/
+
+# Runtime sensitive files & user local configs (NEVER commit)
+Key/*.key
+logs/
+data/update_config.json
+data/unpack_cache/
+
+# Build & release artifacts (upload zip to GitHub Releases instead)
+build/
+dist/
+release/
+*.log
+
+# Compiled C# unpacker binary & intermediate build output (keep tools/nrc_unpack_src/ source)
+tools/NrcUnpack.exe
+tools/oo2core_*.dll
+tools/zlib-ng*.dll
+tools/nrc_unpack_pub/
+tools/nrc_unpack_src/bin/
+tools/nrc_unpack_src/obj/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

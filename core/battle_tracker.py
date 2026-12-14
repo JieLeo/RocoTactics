@@ -1,0 +1,829 @@
+"""单局战斗状态机：记录双方阵容/血量/能量/Buff/已暴露技能，并由实测数据收窄对手面板。
+
+输入：规范化事件 dict（见 on_event）；输出：snapshot() 返回给 UI 的纯 dict。
+"""
+from __future__ import annotations
+
+import math
+import threading
+from dataclasses import dataclass, field
+
+from . import damage as dmg
+from . import stats as st
+from . import traits as trt
+from .constants import DEFAULT_LEVEL, STATS, WEATHER_NAMES
+from .database import Pet, RocoDatabase
+
+# 战斗 stats 列表顺序（属性 ID 1..6）
+_STAT_ORDER = ("hp", "physicalAttack", "magicalAttack", "physicalDefense", "magicalDefense", "speed")
+
+
+@dataclass
+class PetState:
+    side: str
+    slot: int
+    pet_id: int | None = None
+    name: str = "?"
+    level: int = DEFAULT_LEVEL
+    types: tuple = ()
+    pet: Pet | None = None
+    max_hp: int = 0
+    cur_hp: int = 0
+    shield: int = 0
+    energy: int | None = None
+    alive: bool = True
+    extra_types: tuple = ()  # 局内动态附加系别 (extra_sdt)
+    known: dict = field(default_factory=dict)  # 精确面板（我方/协议直接给出）
+    ranges: dict = field(default_factory=dict)  # stat -> [lo, hi]（对手推算）
+    skills: list = field(default_factory=list)  # 我方：已装备技能；对手：已暴露技能
+    buffs: dict = field(default_factory=dict)  # buff_id -> 层数
+    hp_hint: str = ""
+    seen_active: bool = False
+    notes: list = field(default_factory=list)
+
+
+class BattleTracker:
+    def __init__(self, db: RocoDatabase):
+        self.db = db
+        self.lock = threading.RLock()
+        self.reset()
+
+    # ------------------------------------------------------------ 基础
+    def reset(self) -> None:
+        with self.lock:
+            self.team = {"my": [], "enemy": []}
+            self.active = {"my": None, "enemy": None}
+            self.round = 0
+            self.weather_id = 0
+            self.weather_expire_round = 0
+            self.weather = ""
+            self.phase = "待机"
+            self.last_event = ""
+            self.casts: list = []  # 本回合 (side, skill_id)
+            self.defending: set[str] = set()  # 本回合进入防御姿态的阵营
+            self.round_elements: set[str] = set()  # 本回合双方使用过的技能系别
+            self.last_round_elements: set[str] = set()  # 上回合双方使用过的技能系别（热成像/冷光源）
+            self.area_buff_ids: set[int] = set()  # 协议动态标记的 BGS_AREA(26) 场地印记 ID
+            self._speed_done_round: int | None = None
+            self.log: list = []
+            self.finished = False
+            self.version = 0
+
+    def _note(self, text: str) -> None:
+        self.last_event = text
+        self.log.append(text)
+        if len(self.log) > 40:
+            self.log.pop(0)
+
+    def _pet_state(self, side: str, p: dict, slot: int) -> PetState:
+        pet = self.db.get_pet(p.get("pet_id")) or (self.db.find_pet(p.get("name", "")) if p.get("name") else None)
+        ps = PetState(side=side, slot=slot, pet_id=p.get("pet_id") or (pet.id if pet else None),
+                      name=p.get("name") or (pet.name if pet else "?"), level=p.get("level") or DEFAULT_LEVEL,
+                      pet=pet, types=tuple(p.get("types") or (pet.types if pet else ())))
+        ps.max_hp = int(p.get("max_hp") or 0)
+        ps.cur_hp = int(p.get("current_hp") if p.get("current_hp") is not None else ps.max_hp)
+        ps.shield = max(0, int(p.get("shield") or 0))
+        ps.energy = p.get("energy")
+        ps.extra_types = tuple(p.get("extra_types") or ())
+        ps.skills = [int(x) for x in (p.get("skills") or [])][:4]
+        stats = p.get("stats") or []
+        if len(stats) >= 6 and all(isinstance(x, (int, float)) and x > 0 for x in stats[:6]):
+            ps.known = dict(zip(_STAT_ORDER, (int(x) for x in stats[:6])))
+            ps.max_hp = ps.max_hp or ps.known["hp"]
+            ps.cur_hp = ps.cur_hp or ps.max_hp
+        if side == "enemy":
+            self._init_ranges(ps)
+        if ps.pet and ps.max_hp:
+            ps.hp_hint = st.hp_nature_hint(ps.pet.race["hp"], ps.max_hp)
+        return ps
+
+    def _init_ranges(self, ps: PetState) -> None:
+        if not ps.pet or ps.known:
+            return
+        for k in STATS:
+            if k == "hp":
+                continue
+            race = ps.pet.race[k]
+            ps.ranges[k] = [st.calc_stat(k, race, 0, 0.9), st.calc_stat(k, race, 60, 1.2)]
+
+    def clear_buffs(self, side: str | None = None) -> None:
+        with self.lock:
+            for s in ([side] if side else ["my", "enemy"]):
+                for p in self.team[s]:
+                    p.buffs.clear()
+            self.version += 1
+
+    def _get(self, side: str, slot=None, pet_id=None) -> PetState | None:
+        for p in self.team[side]:
+            if (slot is not None and p.slot == slot) or (pet_id is not None and p.pet_id == pet_id):
+                return p
+        return None
+
+    def active_pet(self, side: str) -> PetState | None:
+        i = self.active[side]
+        return self.team[side][i] if i is not None and 0 <= i < len(self.team[side]) else None
+
+    def _buff_scope(self, bid: int) -> str:
+        bid_i = int(bid)
+        if bid_i in self.area_buff_ids:
+            return "area"
+        return self.db.buff_scope(bid_i)
+
+    def _handle_pet_switch_buffs(
+        self,
+        side: str,
+        old_idx: int | None,
+        new_idx: int | None,
+        *,
+        incoming_has_server_buffs: bool = False,
+    ) -> None:
+        """切宠/补宠时的三类 Buff 生命周期处理：
+        1) 场地印记 (area / BGS_AREA=26)：从离场宠移出并留在场上，由新上场宠继承（除非服务端已全量下发新宠 Buff）；
+        2) 临时 Buff (temp / is_clean_when_rest=1)：离场时自动清除；
+        3) 随宠持久 Buff (persist / 如冻结、萌化、永久属性提升)：保留在原精灵身上，再次上场仍在。
+        """
+        if old_idx is None or new_idx is None or old_idx == new_idx:
+            return
+        team = self.team[side]
+        if not (0 <= old_idx < len(team) and 0 <= new_idx < len(team)):
+            return
+        old_ps = team[old_idx]
+        new_ps = team[new_idx]
+        carried_area: dict[int, int] = {}
+        kept: dict[int, int] = {}
+        for bid, stk in old_ps.buffs.items():
+            sc = self._buff_scope(bid)
+            if sc == "area":
+                carried_area[bid] = stk
+            elif sc == "persist":
+                kept[bid] = stk
+            # sc == "temp": 离场直接清除
+        old_ps.buffs = kept
+        if not incoming_has_server_buffs and carried_area:
+            for bid, stk in carried_area.items():
+                new_ps.buffs[bid] = stk
+
+    def set_active(self, side: str, idx: int, *, rest_idx: int | None = None,
+                   incoming_has_server_buffs: bool = False) -> None:
+        with self.lock:
+            if 0 <= idx < len(self.team[side]):
+                old_idx = rest_idx if (rest_idx is not None and 0 <= rest_idx < len(self.team[side])) else self.active[side]
+                self._handle_pet_switch_buffs(
+                    side, old_idx, idx, incoming_has_server_buffs=incoming_has_server_buffs
+                )
+                self.active[side] = idx
+                self.team[side][idx].seen_active = True
+                self.version += 1
+
+    def set_pet(self, side: str, idx: int, pet: Pet) -> None:
+        """手动指定某位置的精灵（离线/补录）。"""
+        with self.lock:
+            while len(self.team[side]) <= idx:
+                self.team[side].append(PetState(side, len(self.team[side])))
+            ps = self._pet_state(side, {"pet_id": pet.id, "name": pet.name, "types": pet.types}, idx)
+            if not ps.max_hp:
+                ps.max_hp = st.calc_stat("hp", pet.race["hp"], 60, 1.0)
+                ps.cur_hp = ps.max_hp
+            if side == "my":
+                ps.known = st.calc_stats(pet.race)
+                ps.skills = [s[0] for s in self.db.pet_usage(pet.id)["skills"]][:4]
+            self.team[side][idx] = ps
+            if self.active[side] is None:
+                self.active[side] = idx
+            self.version += 1
+
+    def set_nature(self, side: str, idx: int, nature_id: str) -> None:
+        """手动设定对手性格 → 面板收窄到该性格（个体 0..60）。"""
+        with self.lock:
+            ps = self.team[side][idx]
+            if not ps.pet:
+                return
+            from .constants import nature_multiplier
+            for k in STATS:
+                if k == "hp":
+                    continue
+                m = nature_multiplier(nature_id, k)
+                ps.ranges[k] = [st.calc_stat(k, ps.pet.race[k], 0, m), st.calc_stat(k, ps.pet.race[k], 60, m)]
+            self.version += 1
+
+    # ------------------------------------------------------------ 事件
+    def on_event(self, ev: dict) -> None:
+        with self.lock:
+            fn = getattr(self, "_on_" + str(ev.get("kind")), None)
+            if fn:
+                fn(ev)
+                self.version += 1
+
+    @staticmethod
+    def _apply_buffs_init(ps: PetState, raw_buffs) -> None:
+        if isinstance(raw_buffs, dict):
+            for bid, stk in raw_buffs.items():
+                if int(stk) > 0:
+                    ps.buffs[int(bid)] = int(stk)
+        elif isinstance(raw_buffs, (list, tuple)):
+            for bid in raw_buffs:
+                ps.buffs[int(bid)] = ps.buffs.get(int(bid), 0) + 1
+
+    @staticmethod
+    def _pet_types(ps: PetState) -> tuple:
+        if not ps.extra_types:
+            return ps.types
+        out = list(ps.types)
+        for t in ps.extra_types:
+            if t and t not in out:
+                out.append(t)
+        return tuple(out)
+
+    @staticmethod
+    def _format_weather(raw) -> tuple[int, str]:
+        if isinstance(raw, int):
+            return raw, WEATHER_NAMES.get(raw, "")
+        if isinstance(raw, str):
+            s = raw.strip()
+            if s.isdigit():
+                wid = int(s)
+                return wid, WEATHER_NAMES.get(wid, "")
+            return 0, s
+        return 0, ""
+
+    def _on_battle_enter(self, ev: dict) -> None:
+        keep_round = ev.get("round")
+        self.reset()
+        for side in ("my", "enemy"):
+            active_idx = None
+            for i, p in enumerate(ev.get(side) or []):
+                ps = self._pet_state(side, p, i)
+                for aid in (p.get("area_buff_ids") or []):
+                    self.area_buff_ids.add(int(aid))
+                self._apply_buffs_init(ps, p.get("buffs"))
+                self.team[side].append(ps)
+                if p.get("is_active") and active_idx is None:
+                    active_idx = i
+            if self.team[side]:
+                self.active[side] = active_idx if active_idx is not None else 0
+                self.team[side][self.active[side]].seen_active = True
+        self.round = keep_round or 1
+        self.weather_id, self.weather = self._format_weather(ev.get("weather"))
+        self.phase = "对战中"
+        self._note(f"进入战斗：我方{len(self.team['my'])}只 / 敌方{len(self.team['enemy'])}只")
+
+    def _on_round_start(self, ev: dict) -> None:
+        if ev.get("round"):
+            self.round = int(ev["round"])
+        else:
+            self.round += 1
+        if self.weather_expire_round and self.round > self.weather_expire_round:
+            self.weather_id = 0
+            self.weather = ""
+            self.weather_expire_round = 0
+        self.last_round_elements = set(self.round_elements)
+        self.round_elements.clear()
+        self.casts = []
+        self.defending.clear()
+        self.phase = "选招中"
+
+    def _on_weather_change(self, ev: dict) -> None:
+        wid = int(ev.get("weather_id") or 0)
+        self.weather_id, self.weather = self._format_weather(wid)
+        self.weather_expire_round = int(ev.get("expire_round") or 0)
+        if self.weather:
+            self._note(f"天气变为 {self.weather}")
+        else:
+            self._note("天气消散")
+
+    def _on_pet_state(self, ev: dict) -> None:
+        side = ev["side"]
+        slot = ev.get("slot")
+        is_evolve = bool(ev.get("evolve"))
+        is_revive = bool(ev.get("revive"))
+        refresh_skills = bool(ev.get("refresh_skills"))
+        for aid in (ev.get("area_buff_ids") or []):
+            self.area_buff_ids.add(int(aid))
+        ps = self._get(side, slot, None) if slot is not None else self._get(side, None, ev.get("pet_id"))
+        if not is_evolve and ps is not None and ev.get("pet_id") and ps.pet_id and int(ev["pet_id"]) != int(ps.pet_id):
+            ps = None  # 常规状态包绝不覆盖不同精灵；局内进化 (evolve=True) 才原地更新形态
+        has_server_buffs = ev.get("buffs") is not None
+        if ps is None:
+            new_slot = slot if (slot is not None and self._get(side, slot, None) is None) else len(self.team[side])
+            ps = self._pet_state(side, ev, new_slot)
+            self._apply_buffs_init(ps, ev.get("buffs"))
+            self.team[side].append(ps)
+        else:
+            if (is_evolve or ps.pet is None) and ev.get("pet_id"):
+                pet = self.db.get_pet(ev["pet_id"])
+                if pet:
+                    ps.pet, ps.pet_id, ps.name, ps.types = pet, pet.id, ev.get("name") or pet.name, pet.types
+                    if side == "enemy" and (is_evolve or not ps.ranges):
+                        ps.ranges.clear()
+                        self._init_ranges(ps)
+                    if is_evolve:
+                        ps.known.clear()
+                        self._note(f"{'我方' if side == 'my' else '敌方'}进化为 {ps.name}")
+            if ev.get("stats") and (is_evolve or not ps.known):
+                stats = ev["stats"]
+                if len(stats) >= 6 and all(isinstance(x, (int, float)) and x > 0 for x in stats[:6]):
+                    ps.known = dict(zip(_STAT_ORDER, (int(x) for x in stats[:6])))
+            if ev.get("skills") and side == "my" and (refresh_skills or not ps.skills):
+                ps.skills = [int(x) for x in ev["skills"]][:4]
+            if ev.get("extra_types") is not None:
+                ps.extra_types = tuple(ev["extra_types"])
+            if ev.get("max_hp"):
+                ps.max_hp = int(ev["max_hp"])
+                if ps.pet:
+                    ps.hp_hint = st.hp_nature_hint(ps.pet.race["hp"], ps.max_hp)
+            if ev.get("current_hp") is not None:
+                ps.cur_hp = int(ev["current_hp"])
+                ps.alive = ps.cur_hp > 0
+            if is_revive:
+                ps.alive = True
+                if ps.cur_hp <= 0 and ps.max_hp > 0:
+                    ps.cur_hp = ps.max_hp
+                self._note(f"{'我方' if side == 'my' else '敌方'}{ps.name} 复活")
+            if ev.get("shield") is not None:
+                ps.shield = max(0, int(ev["shield"]))
+            if ev.get("energy") is not None:
+                ps.energy = int(ev["energy"])
+            if has_server_buffs:
+                ps.buffs.clear()
+                self._apply_buffs_init(ps, ev["buffs"])
+        if ev.get("active"):
+            new_idx = self.team[side].index(ps)
+            rest_slot = ev.get("rest_slot")
+            rest_idx = None
+            if rest_slot is not None:
+                old_ps = self._get(side, rest_slot, None)
+                if old_ps is not None:
+                    rest_idx = self.team[side].index(old_ps)
+            self.set_active(
+                side, new_idx, rest_idx=rest_idx, incoming_has_server_buffs=has_server_buffs
+            )
+            self._note(f"{'我方' if side == 'my' else '敌方'}上场 {ps.name}")
+
+    def _on_skills_update(self, ev: dict) -> None:
+        side, slot = ev["side"], ev.get("slot")
+        ps = self._get(side, slot, None) if slot is not None else self.active_pet(side)
+        if ps and ev.get("skills"):
+            ps.skills = [int(x) for x in ev["skills"]][:4]
+
+    def _on_skill_pos_change(self, ev: dict) -> None:
+        side, slot = ev["side"], ev.get("slot")
+        ps = self._get(side, slot, None) if slot is not None else self.active_pet(side)
+        if not ps or not ps.skills:
+            return
+        arr = list(ps.skills)
+        # 按 1-based 或 0-based 槽位更新顺序
+        for mv in (ev.get("moves") or []):
+            sid = mv.get("skill_id")
+            new_p = mv.get("new_pos")
+            if new_p is None:
+                continue
+            idx = int(new_p) - 1 if int(new_p) >= 1 else int(new_p)
+            if not (0 <= idx < 4):
+                continue
+            while len(arr) <= idx:
+                arr.append(0)
+            if sid and sid in arr:
+                old_i = arr.index(sid)
+                arr[old_i], arr[idx] = arr[idx], arr[old_i]
+            elif sid:
+                arr[idx] = int(sid)
+        ps.skills = [x for x in arr if x][:4]
+
+    def _on_skill_replace(self, ev: dict) -> None:
+        side, slot = ev["side"], ev.get("slot")
+        ps = self._get(side, slot, None) if slot is not None else self.active_pet(side)
+        new_sid = ev.get("new_skill_id")
+        if not ps or not new_sid:
+            return
+        old_sid = ev.get("old_skill_id")
+        if old_sid and old_sid in ps.skills:
+            ps.skills[ps.skills.index(old_sid)] = int(new_sid)
+        elif ev.get("pos") is not None:
+            idx = int(ev["pos"]) - 1 if int(ev["pos"]) >= 1 else int(ev["pos"])
+            if 0 <= idx < len(ps.skills):
+                ps.skills[idx] = int(new_sid)
+            elif len(ps.skills) < 4 and int(new_sid) not in ps.skills:
+                ps.skills.append(int(new_sid))
+
+    def _on_switch(self, ev: dict) -> None:
+        side = ev["side"]
+        ps = self._get(side, ev.get("slot"), ev.get("pet_id"))
+        if ps is not None:
+            rest_idx = None
+            if ev.get("rest_slot") is not None:
+                old_ps = self._get(side, ev.get("rest_slot"), None)
+                if old_ps is not None:
+                    rest_idx = self.team[side].index(old_ps)
+            self.set_active(side, self.team[side].index(ps), rest_idx=rest_idx)
+            self._note(f"{'我方' if side == 'my' else '敌方'}换上 {ps.name}")
+
+    @staticmethod
+    def _is_defense_skill(sk) -> bool:
+        if sk is None or sk.category != "status":
+            return False
+        return ("防御" in sk.name or "减伤" in sk.desc or "抵挡" in sk.desc
+                or "应对攻击" in sk.desc or "减少伤害" in sk.desc)
+
+    @staticmethod
+    def _is_variable_power_skill(sk) -> bool:
+        if sk is None or sk.power <= 1:
+            return True
+        return any(k in sk.desc for k in ("消耗所有能量", "威力永久", "威力越高", "伤害越高"))
+
+    def _on_skill_cast(self, ev: dict) -> None:
+        side = ev["side"]
+        slot = ev.get("slot")
+        is_preplay = bool(ev.get("is_preplay"))
+        is_combo = bool(ev.get("is_combo"))
+        is_interupt = bool(ev.get("is_interupt"))
+        perform_type = ev.get("perform_type")  # 1=SPT_ACTIVE, 2=SPT_PASSIVE, 3=SPT_COUNTER
+        is_non_active = is_preplay or (perform_type in (2, 3))
+        if not is_non_active and slot is not None and 0 <= slot < len(self.team[side]):
+            self.active[side] = slot
+            self.team[side][slot].seen_active = True
+        sk = self.db.get_skill(ev.get("skill_id"))
+        ps = (self.team[side][slot] if (slot is not None and 0 <= slot < len(self.team[side]))
+              else self.active_pet(side))
+        if ev.get("energy_after") is not None and ps:
+            ps.energy = int(ev["energy_after"])
+        if is_non_active or is_interupt:
+            # 入场预演、被动/反击技能或被打断的招式：不计入对手 4 技能槽、不参与先后手速度推断
+            return
+        if ps and sk:
+            if sk.element:
+                self.round_elements.add(sk.element)
+            if side == "enemy" and sk.priority >= 4 and sk.id not in ps.skills and len(ps.skills) < 4:
+                ps.skills.append(sk.id)
+            if self._is_defense_skill(sk):
+                self.defending.add(side)
+        if not (is_combo and any(s == side for s, _ in self.casts)):
+            self.casts.append((side, sk.id if sk else None))
+        self.phase = "结算中"
+        self._note(f"{'我方' if side == 'my' else '敌方'}{ps.name if ps else ''} 使用 {sk.name if sk else ev.get('skill_id')}")
+        self._infer_speed()
+
+    def _on_effect_apply(self, ev: dict) -> None:
+        side, slot = ev["side"], ev.get("slot")
+        ps = self.team[side][slot] if (slot is not None and 0 <= slot < len(self.team[side])) else self.active_pet(side)
+        bid = ev.get("effect_id")
+        if bid and ev.get("is_area"):
+            self.area_buff_ids.add(int(bid))
+        if ps and bid:
+            stack = ev.get("stack")
+            if stack is not None:
+                if int(stack) <= 0:
+                    ps.buffs.pop(bid, None)
+                else:
+                    ps.buffs[bid] = int(stack)
+            elif ev.get("change_type") != 2:
+                ps.buffs[bid] = ps.buffs.get(bid, 0) + 1
+
+    def _on_effect_remove(self, ev: dict) -> None:
+        side, slot = ev["side"], ev.get("slot")
+        ps = self.team[side][slot] if (slot is not None and 0 <= slot < len(self.team[side])) else self.active_pet(side)
+        if ps:
+            ps.buffs.pop(ev.get("effect_id"), None)
+
+    def _on_damage(self, ev: dict) -> None:
+        target_side = ev["target_side"]
+        att_side = ev.get("attacker_side") or ("my" if target_side == "enemy" else "enemy")
+        tslot, aslot = ev.get("target_slot"), ev.get("attacker_slot")
+        # 不再因伤害强行切换在场宠（防止后排波及/反伤把后排切到前台）
+        tgt = (self.team[target_side][tslot] if (tslot is not None and 0 <= tslot < len(self.team[target_side]))
+               else self.active_pet(target_side))
+        att = (self.team[att_side][aslot] if (aslot is not None and 0 <= aslot < len(self.team[att_side]))
+               else self.active_pet(att_side))
+        d = ev.get("damage")
+        hp_after = ev.get("hp_after")
+        shield_after = ev.get("shield_after")
+        if tgt is not None:
+            if shield_after is not None:
+                tgt.shield = max(0, int(shield_after))
+            if hp_after is not None:
+                tgt.cur_hp = int(hp_after)
+                tgt.alive = tgt.cur_hp > 0
+            elif d:
+                tgt.cur_hp = max(0, tgt.cur_hp - int(d))
+        sk = self.db.get_skill(ev.get("skill_id"))
+        # 仅在非暴击、非护盾吸收、非斩杀处决、非未命中、非防御减伤、非致命溢出截断、非变威力技能时反推对手面板
+        dmg_change = ev.get("damage_change") or 0
+        can_narrow = (
+            d and int(d) > 0 and tgt and att and sk
+            and sk.category in ("physical", "magical", "adaptive")
+            and not self._is_variable_power_skill(sk)
+            and not ev.get("is_critical")
+            and not ev.get("has_shield")
+            and not ev.get("execution")
+            and not ev.get("is_miss")
+            and target_side not in self.defending
+            and dmg_change == 0
+            and (hp_after is None or int(hp_after) > 0)
+        )
+        if can_narrow:
+            self._narrow(att, tgt, sk, int(d))
+        tag = " 暴击" if ev.get("is_critical") else (" 护盾" if ev.get("has_shield") else (" 斩杀" if ev.get("execution") else ""))
+        self._note(f"{'我方' if att_side == 'my' else '敌方'}{att.name if att else ''} 对 {tgt.name if tgt else ''} 造成 {d}{tag} 伤害")
+
+    def _on_defeat(self, ev: dict) -> None:
+        side, slot = ev["side"], ev.get("slot")
+        dead_type = int(ev.get("dead_type") or 0)
+        ps = self.team[side][slot] if (slot is not None and 0 <= slot < len(self.team[side])) else self.active_pet(side)
+        if dead_type == 3:
+            # BLOW_AWAY=3 为吹飞离场，并非阵亡
+            if ps:
+                self._note(f"{ps.name} 被吹飞离场")
+            return
+        if ps:
+            ps.alive = False
+            ps.cur_hp = 0
+            ps.shield = 0
+            self._note(f"{ps.name} 倒下")
+
+    def _on_battle_finish(self, ev: dict) -> None:
+        self.finished = True
+        self.phase = "结束:" + str(ev.get("result") or "")
+        self._note("战斗结束 " + str(ev.get("result") or ""))
+
+    # ------------------------------------------------------------ 推算
+    def _buff_pct(self, ps: PetState, key: str) -> float:
+        total = 0.0
+        for bid, n in ps.buffs.items():
+            v = self.db.buff_mods(bid).get(key)
+            if isinstance(v, (int, float)):
+                total += v * max(1, int(n))
+        return total
+
+    def _is_physical(self, att: PetState, sk) -> bool:
+        if sk.category == "physical":
+            return True
+        if sk.category == "magical":
+            return False
+        # adaptive（如愿力冲击）：按攻方双攻较高项判定
+        p_lo, p_hi, _ = self._stat_value(att, "physicalAttack")
+        m_lo, m_hi, _ = self._stat_value(att, "magicalAttack")
+        return (p_lo + p_hi) >= (m_lo + m_hi)
+
+    def _stat_value(self, ps: PetState, stat: str) -> tuple:
+        """返回 (lo, hi, exact:bool)，未含 Buff。"""
+        if stat in ps.known:
+            v = ps.known[stat]
+            return v, v, True
+        if stat in ps.ranges:
+            lo, hi = ps.ranges[stat]
+            return lo, hi, lo == hi
+        if ps.pet:
+            v = st.calc_stat(stat, ps.pet.race[stat], 60, 1.0)
+            return v, v, False
+        return 100, 100, False
+
+    def _opts_with_traits(self, att: PetState, tgt: PetState, sk, *, acted_first: bool | None = None) -> tuple[str, dict, trt.TraitEffect]:
+        phys = self._is_physical(att, sk)
+        atk_mod = self._buff_pct(att, "phyAtkPercent" if phys else "magAtkPercent")
+        def_mod = self._buff_pct(tgt, "phyDefPercent" if phys else "magDefPercent")
+        te = trt.eval_traits(
+            att, tgt, sk, self.db,
+            acted_first=acted_first,
+            last_round_elements=self.last_round_elements,
+            atk_mod_pct=atk_mod,
+            def_mod_pct=def_mod,
+        )
+        if te.atk_mod_override is not None:
+            atk_mod = te.atk_mod_override
+        if te.def_mod_override is not None:
+            def_mod = te.def_mod_override
+        def_mod += te.def_mod_delta
+
+        o: dict = {
+            "attackerLevel": att.level or DEFAULT_LEVEL,
+            "attackModifierPercent": atk_mod,
+            "defenseModifierPercent": def_mod,
+            "flatPowerBonus": self._buff_pct(att, "flatPowerBonus") + te.flat_power_bonus,
+        }
+        if te.effective_power_pct:
+            o["effectivePowerPercent"] = te.effective_power_pct
+        pp = self._buff_pct(att, "powerPercent")
+        tk = self._buff_pct(tgt, "damageTakenPercent")
+        steps = [x for x in (pp, tk, *te.dmg_mult_percents) if x]
+        if steps:
+            o["damageMultiplierPercents"] = steps
+        if te.def_indep_mult != 1.0:
+            o["defenderIndependentMultiplier"] = te.def_indep_mult
+        return te.move_element, o, te
+
+    def _opts(self, att: PetState, tgt: PetState, sk) -> dict:
+        _, o, _ = self._opts_with_traits(att, tgt, sk, acted_first=None)
+        return o
+
+    def _atk_def(self, att, tgt, sk):
+        phys = self._is_physical(att, sk)
+        a = self._stat_value(att, "physicalAttack" if phys else "magicalAttack")
+        d = self._stat_value(tgt, "physicalDefense" if phys else "magicalDefense")
+        return a, d
+
+    def _observed_acted_first(self, att_side: str) -> bool | None:
+        if not self.casts:
+            return None
+        first_side = self.casts[0][0]
+        return True if first_side == att_side else False
+
+    def _narrow(self, att: PetState, tgt: PetState, sk, observed: int) -> None:
+        acted_first = self._observed_acted_first(att.side)
+        move_elem, opts, te = self._opts_with_traits(att, tgt, sk, acted_first=acted_first)
+        at = att.pet.trait_id if att.pet else 0
+        dt = tgt.pet.trait_id if tgt.pet else 0
+        # 依赖无法观测条件，或依赖先后手但本回合先后手未知，或免疫特性时跳过反推
+        if te.uncertain_for_narrow or te.def_indep_mult == 0.0:
+            return
+        if trt.is_order_dependent(at, dt) and acted_first is None:
+            return
+        eff = self.db.effectiveness(move_elem, self._pet_types(tgt))
+        stab = move_elem in self._pet_types(att)
+        phys = self._is_physical(att, sk)
+        (alo, ahi, aexact), (dlo, dhi, dexact) = self._atk_def(att, tgt, sk)
+        if att.side == "my" and tgt.side == "enemy" and not dexact:
+            key = "physicalDefense" if phys else "magicalDefense"
+            r = dmg.narrow_defense(observed, alo, sk.power, eff, stab, opts, dlo, dhi)
+            if r:
+                tgt.ranges[key] = [r[0], r[1]]
+                tgt.notes.append(f"{sk.name}{observed}→{'物防' if phys else '魔防'}{r[0]}-{r[1]}")
+        elif att.side == "enemy" and tgt.side == "my" and not aexact:
+            key = "physicalAttack" if phys else "magicalAttack"
+            r = dmg.narrow_attack(observed, dlo, sk.power, eff, stab, opts, alo, ahi)
+            if r:
+                att.ranges[key] = [r[0], r[1]]
+                att.notes.append(f"{sk.name}{observed}→{'物攻' if phys else '魔攻'}{r[0]}-{r[1]}")
+
+    def _effective_speed(self, ps: PetState) -> tuple:
+        lo, hi, ex = self._stat_value(ps, "speed")
+        pct = self._buff_pct(ps, "speedPercent")
+        flat = self._buff_pct(ps, "speedFlat")
+        f = dmg.percent_factor(pct)
+        return int(lo * f + flat), int(hi * f + flat)
+
+    def _infer_speed(self) -> None:
+        if len(self.casts) < 2 or getattr(self, "_speed_done_round", None) == self.round:
+            return
+        (s1, k1), (s2, k2) = self.casts[0], self.casts[1]
+        if s1 == s2:
+            return
+        sk1, sk2 = self.db.get_skill(k1), self.db.get_skill(k2)
+        if not sk1 or not sk2 or sk1.priority < 4 or sk2.priority < 4 or sk1.priority != sk2.priority:
+            return
+        me, en = self.active_pet("my"), self.active_pet("enemy")
+        if not me or not en or "speed" in en.known:
+            return
+        my_lo, my_hi = self._effective_speed(me)
+        my_spd = my_lo
+        lo, hi = en.ranges.get("speed", [0, 99999])
+        f = dmg.percent_factor(self._buff_pct(en, "speedPercent"))
+        flat = self._buff_pct(en, "speedFlat")
+        if s1 == "enemy":  # 敌方先出手 → 敌速 ≥ 我速（同速随机，保守取等号）
+            lo = max(lo, math.ceil((my_spd - flat) / f))
+            en.notes.append(f"先手于我方 → 速度≥{my_spd}")
+        else:
+            hi = min(hi, math.floor((my_spd - flat) / f))
+            en.notes.append(f"后手于我方 → 速度≤{my_spd}")
+        if lo <= hi:
+            en.ranges["speed"] = [lo, hi]
+        self._speed_done_round = self.round
+
+    # ------------------------------------------------------------ 快照
+    def _preview_acted_first(self, att: PetState, tgt: PetState, sk=None) -> bool | None:
+        if sk is not None and sk.priority < 5 and sk.priority >= 4:
+            return False  # 后手-1（如后发制人）
+        a_lo, a_hi = self._effective_speed(att)
+        t_lo, t_hi = self._effective_speed(tgt)
+        if sk is not None and sk.priority > 5:
+            # 先手+1（如先发制人）：即使速度慢也有先手可能，保守按待定显示双分支
+            return True if a_lo > t_hi else None
+        if a_lo > t_hi:
+            return True
+        if a_hi < t_lo:
+            return False
+        return None
+
+    def _skill_preview(self, att: PetState, tgt: PetState, sid: int) -> dict:
+        sk = self.db.get_skill(sid)
+        if not sk:
+            return {"id": sid, "name": str(sid)}
+        out = {"id": sk.id, "name": sk.name, "element": sk.element, "category": sk.category, "cost": sk.cost,
+               "power": sk.power, "text": "", "traits": []}
+        if sk.category == "status" or sk.power <= 0 or not tgt:
+            out["text"] = "变化技能" if sk.category == "status" else ""
+            return out
+        at = att.pet.trait_id if att.pet else 0
+        dt = tgt.pet.trait_id if tgt.pet else 0
+        acted_first = self._preview_acted_first(att, tgt, sk)
+        # 若特性依赖先后手且当前速度待定，分别计算未触发/触发并取区间并集
+        branches = [False, True] if (acted_first is None and trt.is_order_dependent(at, dt)) else [acted_first]
+        (alo, ahi, _), (dlo, dhi, _) = self._atk_def(att, tgt, sk)
+
+        lo_all, hi_all = None, None
+        final_eff, final_stab, final_elem = 1.0, False, sk.element
+        tags: list[str] = []
+        for af in branches:
+            move_elem, opts, te = self._opts_with_traits(att, tgt, sk, acted_first=af)
+            eff = self.db.effectiveness(move_elem, self._pet_types(tgt))
+            stab = move_elem in self._pet_types(att)
+            a_lo = dmg.damage_range(alo, dlo, dhi, sk.power, eff, stab, opts)
+            a_hi = dmg.damage_range(ahi, dlo, dhi, sk.power, eff, stab, opts)
+            b_lo, b_hi = min(a_lo[0], a_hi[0]), max(a_lo[1], a_hi[1])
+            lo_all = b_lo if lo_all is None else min(lo_all, b_lo)
+            hi_all = b_hi if hi_all is None else max(hi_all, b_hi)
+            final_eff, final_stab, final_elem = eff, stab, move_elem
+            for t in te.tags:
+                tag = (t + "?") if len(branches) > 1 else t
+                if tag not in tags:
+                    tags.append(tag)
+
+        hp = (tgt.cur_hp or tgt.max_hp) + (tgt.shield or 0)
+        out["element"] = final_elem
+        out["traits"] = tags
+        out.update({"eff": final_eff, "stab": final_stab, "min": lo_all, "max": hi_all,
+                    "pct_min": round(100 * lo_all / tgt.max_hp, 1) if tgt.max_hp else None,
+                    "pct_max": round(100 * hi_all / tgt.max_hp, 1) if tgt.max_hp else None,
+                    "ko": "免疫" if hi_all == 0 else dmg.ko_label(lo_all, hi_all, hp)})
+        return out
+
+    def _pet_view(self, ps: PetState | None, idx: int, active: bool) -> dict | None:
+        if ps is None:
+            return None
+        tr_sk = self.db.get_trait(ps.pet.trait_id) if ps.pet else None
+        all_types = self._pet_types(ps)
+        v = {"idx": idx, "name": ps.name, "pet_id": ps.pet_id, "types": list(all_types), "level": ps.level,
+             "hp": ps.cur_hp, "max_hp": ps.max_hp, "shield": ps.shield, "energy": ps.energy, "alive": ps.alive, "active": active,
+             "buffs": [{"id": b, "name": self.db.buff_name(b), "n": n, "scope": self._buff_scope(b)}
+                       for b, n in ps.buffs.items()],
+             "trait_name": tr_sk.name if tr_sk else "",
+             "trait_desc": tr_sk.desc if tr_sk else "",
+             "hp_hint": ps.hp_hint, "notes": ps.notes[-3:], "skills": list(ps.skills)}
+        if ps.pet or all_types:
+            v["weak"] = [(e, m) for e, m in self.db.weaknesses(all_types)][:5]
+        return v
+
+    def snapshot(self) -> dict:
+        with self.lock:
+            me, en = self.active_pet("my"), self.active_pet("enemy")
+            snap = {
+                "round": self.round, "weather": self.weather, "phase": self.phase, "last": self.last_event,
+                "log": list(self.log[-6:]), "version": self.version,
+                "my_team": [self._pet_view(p, i, i == self.active["my"]) for i, p in enumerate(self.team["my"])],
+                "enemy_team": [self._pet_view(p, i, i == self.active["enemy"]) for i, p in enumerate(self.team["enemy"])],
+                "my": self._pet_view(me, self.active["my"], True) if me else None,
+                "enemy": self._pet_view(en, self.active["enemy"], True) if en else None,
+                "my_skills": [], "enemy_slots": [], "enemy_stats": {}, "speed": None, "threats": [],
+            }
+            if me and en:
+                snap["my_skills"] = [self._skill_preview(me, en, sid) for sid in me.skills]
+                snap["speed"] = self._speed_verdict(me, en)
+            if en:
+                snap["enemy_slots"] = self._enemy_slots(en, me)
+                snap["enemy_stats"] = {k: self._stat_value(en, k)[:2] for k in STATS if k != "hp"}
+            if me and en:
+                snap["threats"] = self._threats(en, me)
+            return snap
+
+    def _enemy_slots(self, en: PetState, me: PetState | None = None) -> list:
+        slots = []
+        for sid in en.skills:
+            sk = self.db.get_skill(sid)
+            item = {"id": sid, "name": sk.name if sk else str(sid), "element": sk.element if sk else "",
+                    "revealed": True, "pct": None}
+            if me is not None:
+                item["preview"] = self._skill_preview(en, me, sid)
+            slots.append(item)
+        if en.pet_id is not None:
+            have = set(en.skills)
+            for sid, name, pct in self.db.pet_usage(en.pet_id)["skills"]:
+                if len(slots) >= 4:
+                    break
+                if sid in have:
+                    continue
+                sk = self.db.get_skill(sid)
+                item = {"id": sid, "name": name, "element": sk.element if sk else "", "revealed": False, "pct": pct}
+                if me is not None:
+                    item["preview"] = self._skill_preview(en, me, sid)
+                slots.append(item)
+        return slots
+
+    def _speed_verdict(self, me: PetState, en: PetState) -> dict:
+        m_lo, m_hi = self._effective_speed(me)
+        e_lo, e_hi = self._effective_speed(en)
+        if m_lo > e_hi:
+            verdict = "我方先手"
+        elif m_hi < e_lo:
+            verdict = "敌方先手"
+        else:
+            verdict = "速度待定"
+        return {"my": [m_lo, m_hi], "enemy": [e_lo, e_hi], "verdict": verdict}
+
+    def _threats(self, en: PetState, me: PetState) -> list:
+        out = []
+        for slot in self._enemy_slots(en):
+            if slot["revealed"] or (slot["pct"] or 0) >= 30:
+                p = self._skill_preview(en, me, slot["id"])
+                if p.get("max") is not None:
+                    p["revealed"] = slot["revealed"]
+                    out.append(p)
+        out.sort(key=lambda x: -(x.get("max") or 0))
+        return out[:2]

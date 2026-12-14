@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <CUE4PARSE_SKIP_NATIVE>true</CUE4PARSE_SKIP_NATIVE>
+    <!-- CUE4Parse 仓库位置：环境变量 CUE4PARSE_DIR 覆盖，默认指向本地构建缓存 -->
+    <CUE4ParseDir Condition="'$(CUE4ParseDir)' == ''">$([System.Environment]::GetEnvironmentVariable('CUE4PARSE_DIR'))</CUE4ParseDir>
+    <CUE4ParseDir Condition="'$(CUE4ParseDir)' == ''">E:/AILib/.cache/rocom_build/CUE4Parse</CUE4ParseDir>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="$(CUE4ParseDir)/CUE4Parse/CUE4Parse.csproj" />
+  </ItemGroup>
+
+</Project>

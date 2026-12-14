@@ -1,0 +1,7 @@
+PyQt5
+numpy
+scapy
+pycryptodome
+protobuf
+msgpack
+pytest
