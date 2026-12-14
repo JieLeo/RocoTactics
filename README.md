@@ -1,5 +1,7 @@
 # RocoTactics
 
+**简体中文** | [English](README_EN.md)
+
 《洛克王国：世界》轻量级 PvP 透明悬浮窗助手（纯 Python + PyQt5，支持一键同步本地游戏数据）。
 
 ## 核心功能

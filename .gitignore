@@ -25,6 +25,9 @@ tools/nrc_unpack_pub/
 tools/nrc_unpack_src/bin/
 tools/nrc_unpack_src/obj/
 
+# Local maintainer notes (NEVER commit)
+RELEASE_GUIDE.md
+
 # OS / IDE
 .DS_Store
 Thumbs.db
