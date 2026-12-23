@@ -24,7 +24,6 @@ CREATE TABLE pets(id INTEGER PRIMARY KEY, name TEXT, types TEXT, hp INT, patk IN
 CREATE TABLE skills(id INTEGER PRIMARY KEY, name TEXT, element TEXT, category TEXT, power INT, cost INT, priority INT, desc TEXT);
 CREATE TABLE buffs(id INTEGER PRIMARY KEY, name TEXT, desc TEXT, mods TEXT, clean_on_rest INTEGER NOT NULL DEFAULT 1, is_area INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE type_chart(atk TEXT, def TEXT, mult REAL, PRIMARY KEY(atk, def));
-CREATE TABLE pvp_usage(pet_id INTEGER PRIMARY KEY, natures TEXT, skills TEXT);
 CREATE INDEX pets_name ON pets(name);
 CREATE INDEX skills_name ON skills(name);
 """
@@ -42,7 +41,7 @@ def strip_tags(s: str) -> str:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="从原始游戏数据表重建 data/roco_lite.sqlite")
-    ap.add_argument("--auth-dir", required=True, help="包含 authority/、roco_buff_calc_map.json、pokedex_800_pvp_usage_v340.json 的目录")
+    ap.add_argument("--auth-dir", required=True, help="包含 authority/、roco_buff_calc_map.json 的目录")
     ap.add_argument("--rock-json", required=True, help="包含 18x18 typeChart 与技能校对的 runtime.json 路径")
     args = ap.parse_args()
     auth_dir = Path(args.auth_dir)
@@ -53,7 +52,6 @@ def main() -> None:
     level_skill = load(auth_dir / "authority" / "level_skill.json")
     buff = load(auth_dir / "authority" / "buff.json")
     buff_map = load(auth_dir / "roco_buff_calc_map.json")
-    usage = load(auth_dir / "pokedex_800_pvp_usage_v340.json")["pets"]
     rock = load(rock_json)
 
     rock_skill = {}
@@ -122,22 +120,11 @@ def main() -> None:
     db.executemany("INSERT INTO buffs VALUES(?,?,?,?,?,?)", rows)
     n_buffs = len(rows)
 
-    # usage
-    rows = []
-    for pid, u in usage.items():
-        if u.get("data_status") != "ok":
-            continue
-        nat = [(x["name"], x["percent"]) for x in (u.get("nature_usage") or [])[:5]]
-        sk = [(x["id"], x["name"], x["percent"]) for x in (u.get("skill_usage") or [])[:8]]
-        rows.append((int(pid), json.dumps(nat, ensure_ascii=False), json.dumps(sk, ensure_ascii=False)))
-    db.executemany("INSERT INTO pvp_usage VALUES(?,?,?)", rows)
-    n_usage = len(rows)
-
     db.execute("INSERT INTO meta VALUES('rules', ?)", (rock["meta"].get("rulesVersion", ""),))
     db.commit()
     db.execute("VACUUM")
     db.close()
-    print(f"OK {OUT} {OUT.stat().st_size/1024:.0f} KB pets={len(pets)} skills={len(skills)} buffs={n_buffs} usage={n_usage}")
+    print(f"OK {OUT} {OUT.stat().st_size/1024:.0f} KB pets={len(pets)} skills={len(skills)} buffs={n_buffs}")
 
 
 if __name__ == "__main__":

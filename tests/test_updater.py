@@ -4,7 +4,6 @@ import json
 import shutil
 import sqlite3
 import struct
-import urllib.error
 from pathlib import Path
 
 import msgpack
@@ -236,28 +235,11 @@ def test_import_parsed_dir_updates_lite_and_rkpp(tmp_path):
         conn.close()
 
 
-def test_db_summary_and_usage_import(tmp_path):
+def test_db_summary_and_pvp_usage_table_dropped(tmp_path):
     dbp = _copy_db(tmp_path)
     s0 = updater.db_summary(dbp)
-    assert s0["pets"] > 500 and s0["pvp_usage"] > 0
-
-    f = tmp_path / "usage.json"
-    f.write_text(json.dumps({
-        "pets": {
-            "3006": {
-                "data_status": "ok",
-                "nature_usage": [{"name": "开朗", "percent": 77.5}],
-                "skill_usage": [{"id": 7040370, "name": "火焰箭", "percent": 88.8}],
-            }
-        }
-    }, ensure_ascii=False), encoding="utf-8")
-    r = updater.import_usage_json(f, dbp)
-    assert r["updated"] == 1
-
-    db = RocoDatabase(dbp)
-    assert db.pet_usage(3006)["skills"][0][0] == 7040370
-    s1 = updater.db_summary(dbp)
-    assert "usage_updated_at" in s1["meta"]
+    assert s0["pets"] > 500 and s0["skills"] > 500 and s0["buffs"] > 500
+    assert "pvp_usage" not in s0
 
 
 def test_import_authority_dir(tmp_path):
@@ -277,35 +259,7 @@ def test_import_authority_dir(tmp_path):
     assert db.get_pet(99999).name == "测试新宠"
 
 
-def test_fetch_api_success_and_401(tmp_path, monkeypatch):
-    dbp = _copy_db(tmp_path)
-
-    class _FakeResp(io.BytesIO):
-        def __enter__(self): return self
-        def __exit__(self, *a): pass
-
-    def fake_ok(req, timeout=8):
-        assert req.get_header("Authorization") == "Bearer testtok"
-        return _FakeResp(json.dumps({
-            "data": {
-                "nature_usage": [{"name": "固执", "percent": 60.0}],
-                "skill_usage": [{"id": 7040370, "name": "火焰箭", "percent": 91.0}],
-            }
-        }).encode("utf-8"))
-
-    monkeypatch.setattr(updater.urllib.request, "urlopen", fake_ok)
-    res = updater.fetch_pvp_usage_api(dbp, token="testtok", pet_ids=[3006])
-    assert res["updated"] == 1 and not res["error"]
-
-    def fake_401(req, timeout=8):
-        raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, None)
-
-    monkeypatch.setattr(updater.urllib.request, "urlopen", fake_401)
-    res2 = updater.fetch_pvp_usage_api(dbp, token="", pet_ids=[3006])
-    assert res2["updated"] == 0 and "401" in res2["error"]
-
-
-def test_one_click_update_pak_and_graceful_api_warning(tmp_path, monkeypatch):
+def test_one_click_update_pak_only(tmp_path, monkeypatch):
     dbp = _copy_db(tmp_path)
     rkpp_p = _copy_rkpp_db(tmp_path)
     parsed_dir = tmp_path / "parsed"
@@ -330,21 +284,22 @@ def test_one_click_update_pak_and_graceful_api_warning(tmp_path, monkeypatch):
             "failed": 0,
         }
 
-    def fake_401(req, timeout=8):
-        raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, None)
-
     monkeypatch.setattr(updater, "unpack_paks", fake_unpack)
-    monkeypatch.setattr(updater.urllib.request, "urlopen", fake_401)
 
     res = updater.one_click_update(
         paks_path=tmp_path / "Paks",
-        sync_usage=True,
         db_path=dbp,
         rkpp_db_path=rkpp_p,
     )
     assert res["ok"] is True
     assert res["pak"]["pets"] == 1
-    assert len(res["warnings"]) == 1 and "401" in res["warnings"][0]
+    assert res["warnings"] == []
+    db_chk = sqlite3.connect(str(dbp))
+    try:
+        names = {r[0] for r in db_chk.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    finally:
+        db_chk.close()
+    assert "pvp_usage" not in names
     assert RocoDatabase(dbp).get_pet(99003).name == "一键更新宠"
 
 

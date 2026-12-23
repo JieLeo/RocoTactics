@@ -175,7 +175,7 @@ def test_enemy_uncast_skills_never_revealed_and_nameless_buffs_hidden():
     # 愿力大招 (7700014) 也不应占掉敌方常规 4 技能槽
     tr.on_event({"kind": "skill_cast", "side": "enemy", "slot": 0, "skill_id": 7700014, "perform_type": 1})
     assert tr.team["enemy"][0].skills == []
-    assert all(not s["revealed"] for s in tr.snapshot()["enemy_slots"])
+    assert tr.snapshot()["enemy_slots"] == []
 
     # 无名内部引擎 Buff (20010038 name=='') 不应出现在 HUD 可见列表
     tr.on_event({"kind": "effect_apply", "side": "enemy", "slot": 0, "effect_id": 20010038, "stack": 1})
@@ -223,3 +223,74 @@ def test_joint_nature_estimator_cross_stat_narrowing():
     tr.on_event({"kind": "damage", "target_side": "enemy", "target_slot": 0, "attacker_side": "my", "attacker_slot": 0,
                  "damage": 12, "hp_after": 288, "skill_id": 7040370})
     assert tr.team["enemy"][0].ranges == before_ranges
+
+
+def test_arbitrary_level_temp_level_buffs_weather_and_deprecated_filter():
+    from core.constants import WEATHER_NAMES
+
+    # 1) 4 种新天气补全
+    assert WEATHER_NAMES[15] == "永夜" and WEATHER_NAMES[16] == "流星"
+    assert WEATHER_NAMES[17] == "流星雨" and WEATHER_NAMES[18] == "逆转传说"
+
+    # 2) 废弃精灵过滤（避免搜“超能阿布”命中废弃 3169）
+    abu_sp = db.find_pet("超能阿布")
+    assert abu_sp is not None and abu_sp.id != 3169 and "已废弃" not in abu_sp.name
+    assert all("已废弃" not in p.name for p in db.search_pets("超能阿布"))
+
+    # 3) 任意等级六维公式（Lv60 恒等 + Lv80/Lv99 精确扩展）与 NatureEstimator.set_level
+    abu = db.find_pet("阿布")
+    assert st.calc_stat("hp", abu.race["hp"], 60, 1.0, level=60) == st.calc_stat("hp", abu.race["hp"], 60, 1.0)
+    hp60 = st.calc_stat("hp", abu.race["hp"], 60, 1.2, level=60)
+    atk60 = st.calc_stat("physicalAttack", abu.race["physicalAttack"], 60, 1.0, level=60)
+    atk80 = st.calc_stat("physicalAttack", abu.race["physicalAttack"], 60, 1.0, level=80)
+    assert atk80 > atk60
+    est = st.NatureEstimator(abu.race, level=60)
+    assert est.observe_max_hp(hp60) is True
+    assert len(est.possible_natures) == 5
+    est.set_level(80)
+    assert len(est.possible_natures) == 5  # 升级后已收窄性格保留
+    assert est.ranges()["physicalAttack"][1] == atk80
+
+    # 4) 局内临时等级同步 + 圣龙斩威力加成 + 低于 80 级承伤加成不重复叠加
+    my_pet = db.find_pet("火神")
+    tr = BattleTracker(db)
+    tr.on_event({
+        "kind": "battle_enter", "round": 1,
+        "my": [{"pet_id": my_pet.id, "name": my_pet.name, "level": 60, "max_hp": 420, "current_hp": 420,
+                "stats": [420, 250, 200, 180, 180, 210], "skills": [7040370, 7050190]}],
+        "enemy": [{"pet_id": abu_sp.id, "name": abu_sp.name, "level": 60, "max_hp": hp60, "current_hp": hp60}],
+    })
+    en = tr.team["enemy"][0]
+    me = tr.team["my"][0]
+    # 模拟圣龙的心愿特性 (200328) + 服务器同时下发 Buff 23000070：不应重复叠加成两次 +30%
+    en.buffs[23000070] = 1
+    pv_with_buff = tr._skill_preview(me, en, 7040370)
+    # 去掉 Buff 23000070 后若特性为 200328 应仍生效一次 +30%；升级至 85 级后 23000070 失效
+    tr.on_event({"kind": "level_change", "side": "enemy", "slot": 0, "level": 85})
+    assert en.level == 85 and en.level_gained == 25
+    pv_lv85 = tr._skill_preview(me, en, 7040370)
+    assert pv_lv85["max"] < pv_with_buff["max"]  # 升至 85 级后不仅防御更高且 <80 级易伤消失
+
+    # 5) 圣龙斩 (7000400) 按 level_gained * 20 提升威力
+    sk_slz = db.get_skill(7000400)
+    assert sk_slz is not None
+    _, opts_slz, te_slz = tr._opts_with_traits(en, me, sk_slz)
+    assert opts_slz["flatPowerBonus"] >= 500 and "圣龙斩+500" in te_slz.tags
+
+    # 6) 新建模 Buff：冥龙之盾 (20111600 -50%)、剪影 (23000120 +20)、火系抗性 (28920010 仅降火伤不降水伤)
+    en.buffs.clear()
+    pv_fire_base = tr._skill_preview(me, en, 7040370)  # 火焰箭（火）
+    pv_water_base = tr._skill_preview(me, en, 7050190)  # 水炮（水）
+    en.buffs[28920010] = 1  # 火系系别抗性+20%
+    pv_fire_res = tr._skill_preview(me, en, 7040370)
+    pv_water_res = tr._skill_preview(me, en, 7050190)
+    assert pv_fire_res["max"] < pv_fire_base["max"]
+    assert pv_water_res["max"] == pv_water_base["max"]
+    en.buffs.clear()
+    en.buffs[20111600] = 1  # 冥龙之盾 -50%
+    pv_shield = tr._skill_preview(me, en, 7040370)
+    assert pv_shield["max"] < pv_fire_base["max"]
+    en.buffs.clear()
+    me.buffs[23000120] = 1  # 剪影 +20 威力
+    pv_shadow = tr._skill_preview(me, en, 7040370)
+    assert pv_shadow["min"] > pv_fire_base["min"]

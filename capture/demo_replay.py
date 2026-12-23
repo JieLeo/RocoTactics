@@ -26,18 +26,13 @@ def _true_stats(pet, nature, iv):
 
 
 def _damaging(db: RocoDatabase, pet, n=4):
-    ids = []
-    for sid, _name, _pct in db.pet_usage(pet.id)["skills"]:
+    cand = []
+    for sid in pet.skill_pool:
         sk = db.get_skill(sid)
-        if sk and sk.category in ("physical", "magical") and sk.power > 0 and sid not in ids:
-            ids.append(sid)
-    for sid in pet.skill_pool:  # 不足时用学习池补
-        sk = db.get_skill(sid)
-        if len(ids) >= n:
-            break
-        if sk and sk.category in ("physical", "magical") and sk.power > 0 and sid not in ids:
-            ids.append(sid)
-    return ids[:n]
+        if sk and sk.category in ("physical", "magical") and sk.power > 0 and sid not in [c[0] for c in cand]:
+            cand.append((sid, sk.power))
+    cand.sort(key=lambda x: -x[1])
+    return [sid for sid, _ in cand[:n]]
 
 
 class DemoBattle:

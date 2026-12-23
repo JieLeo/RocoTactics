@@ -74,13 +74,14 @@ class Chip(QLabel):
 
     def set_font_px(self, px: int):
         self.font_px = px
+        self.setMinimumHeight(px * 2 + 12)
 
-    def show_skill(self, name: str, element: str, revealed: bool, pct=None, preview: dict | None = None):
+    def show_skill(self, name: str, element: str, revealed: bool = True, preview: dict | None = None):
         col = ELEMENT_COLOR.get(element, "#8a909c")
         sub_px = max(9, self.font_px - 2)
-        title = name if revealed else (f"{name} {pct:.0f}%" if pct is not None else name)
+        title = name
         sub = ""
-        tip = f"{'已释放' if revealed else '热门猜测'}：{name}" + (f"（{element}）" if element else "")
+        tip = f"已释放：{name}" + (f"（{element}）" if element else "")
         if preview:
             if preview.get("min") is not None:
                 rng = str(preview["min"]) if preview["min"] == preview["max"] else f'{preview["min"]}-{preview["max"]}'
@@ -108,7 +109,7 @@ class Chip(QLabel):
 
     def show_empty(self):
         self.setStyleSheet("background:transparent;border:1px dashed #3a4258;border-radius:4px;padding:2px 4px;color:#4a5268;")
-        self.setText("—")
+        self.setText("")
         self.setToolTip("")
 
 

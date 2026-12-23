@@ -363,6 +363,72 @@ def test_audit_all_10_protocol_categories():
     assert tr.finished is True and "强制结束" in tr.phase
 
 
+def test_new_pvp_protocol_fields_temp_level_max_energy_actual_cost_and_clone():
+    from core.battle_tracker import BattleTracker
+    from core.database import RocoDatabase
+
+    db = RocoDatabase()
+    tr = BattleTracker(db)
+    c = EventConverter()
+    c.my_uin = 10001
+
+    # 进场携带 temp_level=99、max_energy=15 以及 CLONE(2) 替代 ORIGIN(1) 的 skill_round_data
+    enter = {
+        "round": 1, "weather_id": 15,
+        "init_info": {
+            "battle_id": 99001, "battler_uin": 10001,
+            "player_team": [
+                {"base": {"role_uin": 10001}, "pets": [
+                    {"battle_inside_pet_info": {
+                        "pet_id": 201, "base_conf_id": 3006, "pos": 1, "is_entered": True,
+                        "temp_level": 99, "max_energy": 15,
+                        "battle_attr": [0, 520, 310, 200, 210, 190, 250] + [0]*18 + [520],
+                        "skill_round_data": [
+                            {"skill_id": 7040370, "pos": 1, "skill_change_status": {"value": 1}},
+                            {"skill_id": 7040390, "pos": 1, "change_src_skill": 7040370, "skill_change_status": {"value": 2}},
+                            {"skill_id": 7020780, "pos": 2, "skill_change_status": {"value": 0}},
+                        ],
+                    }, "battle_common_pet_info": {"level": 60, "energy": 12}},
+                ]},
+            ],
+            "enemy_team": [
+                {"base": {"role_uin": 20002}, "pets": [
+                    {"battle_inside_pet_info": {
+                        "pet_id": 401, "base_conf_id": 3168, "pos": 1, "is_entered": True,
+                        "is_player_enemy": True, "temp_level": 65,
+                        "battle_attr": [0, 460] + [0]*23 + [460],
+                    }, "battle_common_pet_info": {"level": 60, "energy": 10}},
+                ]},
+            ],
+        },
+    }
+    for e in c.convert("battle_enter", {}, decoded=enter, opcode=0x1335):
+        tr.on_event(e)
+    assert tr.weather == "永夜"
+    assert tr.team["my"][0].level == 99 and tr.team["my"][0].base_level == 60
+    assert tr.team["my"][0].max_energy == 15
+    assert tr.team["my"][0].skills == [7040390, 7020780]  # ORIGIN(1) 已被 CLONE(2) 替代，不重复占位
+    assert tr.team["enemy"][0].level == 65
+
+    # perform 中通过 pet_sync_info 同步 temp_level=70 / max_energy=20，并通过 actual_cost_energy 扣减能量
+    perf = {
+        "perform_cmd": {
+            "round": 1, "seq_num": 1,
+            "perform_info": [
+                {"type": {"value": 1}, "group_id": 1, "exec_index": 1,
+                 "skill_cast": {"caster_id": 201, "skill_id": 7040390, "type": {"value": 1}, "actual_cost_energy": 4},
+                 "sync_data": {"pet_sync_info": [
+                     {"pet_id": 401, "temp_level": 70, "max_energy": 20},
+                 ]}},
+            ],
+        }
+    }
+    for e in c.convert("pvp_perform", {}, decoded=perf, opcode=0x13FC):
+        tr.on_event(e)
+    assert tr.team["my"][0].energy == 8  # 12 - actual_cost_energy(4)
+    assert tr.team["enemy"][0].level == 70 and tr.team["enemy"][0].max_energy == 20
+
+
 def test_rkpp_import_and_ifaces():
     svc = CaptureService(lambda e: None)
     ifaces = svc.list_interfaces()

@@ -1,4 +1,4 @@
-"""六维面板计算（Lv60，公式取自 ROCK 的 dp()）。"""
+"""六维面板计算（支持任意等级，含 Lv60 及局内突破 >60 临时等级；公式来自 ATTR_GLOBAL_CONFIG + GROW_LEVEL_CONF）。"""
 from __future__ import annotations
 
 import math
@@ -17,38 +17,45 @@ def _up(u: float, a: float) -> int:
     return js_round(u)
 
 
-def calc_stat(kind: str, race: int, display_iv: int = 60, nature_mult: float = 1.0) -> int:
+def calc_stat(kind: str, race: int, display_iv: int = 60, nature_mult: float = 1.0, level: int = 60) -> int:
     iv = min(100.0, max(0.0, float(display_iv)))
     a = iv / 6.0
+    lv = max(1, int(level or 60))
     if kind == "hp":
-        f = _up(1.7 * (race + 3 * a), a) + 70
+        coef = ((lv + 25) * 2) / 100.0  # Lv60 -> 1.7
+        f = _up(coef * (race + 3 * a), a) + (10 + lv)  # Lv60 -> +70
         return js_round(f * nature_mult) + 100
-    f = _up(1.1 * (race + 3 * a), a) + 10
+    coef = (lv + 50) / 100.0  # Lv60 -> 1.1
+    f = _up(coef * (race + 3 * a), a) + 10
     return js_round(f * nature_mult) + 50
 
 
-def calc_stats(race: dict, ivs: dict | None = None, nature_id: str = "neutral") -> dict:
+def calc_stats(race: dict, ivs: dict | None = None, nature_id: str = "neutral", level: int = 60) -> dict:
     ivs = ivs or {}
-    return {k: calc_stat(k, race[k], ivs.get(k, 60), nature_multiplier(nature_id, k)) for k in STATS}
+    return {k: calc_stat(k, race[k], ivs.get(k, 60), nature_multiplier(nature_id, k), level=level) for k in STATS}
 
 
-def stat_bounds(kind: str, race: int) -> tuple:
+def stat_bounds(kind: str, race: int, level: int = 60) -> tuple:
     """(最小值, 满个体中性, 最大值)：最小=0个体且-10%性格，最大=满个体且+20%性格。"""
-    return (calc_stat(kind, race, 0, 0.9), calc_stat(kind, race, 60, 1.0), calc_stat(kind, race, 60, 1.2))
+    return (
+        calc_stat(kind, race, 0, 0.9, level=level),
+        calc_stat(kind, race, 60, 1.0, level=level),
+        calc_stat(kind, race, 60, 1.2, level=level),
+    )
 
 
-def infer_hp_candidates(race_hp: int, observed_max_hp: int) -> list[tuple]:
+def infer_hp_candidates(race_hp: int, observed_max_hp: int, level: int = 60) -> list[tuple]:
     """由实测最大生命反推 [(性格倍率, 个体点数)]（个体点数 0..60 全部枚举）。"""
     out = []
     for mult in (0.9, 1.0, 1.2):
         for iv in range(0, 61):
-            if calc_stat("hp", race_hp, iv, mult) == observed_max_hp:
+            if calc_stat("hp", race_hp, iv, mult, level=level) == observed_max_hp:
                 out.append((mult, iv))
     return out
 
 
-def hp_nature_hint(race_hp: int, observed_max_hp: int) -> str:
-    c = infer_hp_candidates(race_hp, observed_max_hp)
+def hp_nature_hint(race_hp: int, observed_max_hp: int, level: int = 60) -> str:
+    c = infer_hp_candidates(race_hp, observed_max_hp, level=level)
     mults = {m for m, _ in c}
     if not c:
         return "未知"
@@ -62,27 +69,39 @@ def hp_nature_hint(race_hp: int, observed_max_hp: int) -> str:
 
 
 class NatureEstimator:
-    """基于 31 种性格 × 0..60 离散个体的联合约束传播模型（Lv60）。
+    """基于 31 种性格 × 0..60 离散个体的联合约束传播模型（支持任意等级与局内临时等级动态重算）。
 
     核心原理：
     - 精灵只有唯一一个性格 n ∈ NATURES（31 种），它同时决定六维各自的性格倍率 m ∈ {0.9, 1.0, 1.2}；
     - 任一维度（最大生命、受击防御、攻击物/魔攻、先后手速度）一旦排除某个性格倍率，
       对应性格立刻从 possible_natures 中淘汰，并联动收窄其余所有维度的取值区间；
+    - 局内发生临时等级变化时，调用 set_level(new_level) 保持已收窄的性格与个体，按新等级重算六维；
     - 若某次观测与当前候选集无交集（如存在未建模机制/Buff），自动原子回滚不破坏状态。
     """
 
-    def __init__(self, race: dict):
+    def __init__(self, race: dict, level: int = 60):
         self.race = dict(race)
+        self.level: int = max(1, int(level or 60))
         self.possible_natures: set[str] = set(NATURES.keys())
         self.valid_ivs: dict[str, dict[float, set[int]]] = {
             k: {m: set(range(0, 61)) for m in (0.9, 1.0, 1.2)}
             for k in STATS
         }
-        # 预计算 (stat, mult) -> {stat_val: [ivs]} 加速查询
-        self._val_cache: dict[tuple[str, float, int], int] = {
-            (k, m, iv): calc_stat(k, self.race[k], iv, m)
+        self._val_cache: dict[tuple[str, float, int], int] = {}
+        self._rebuild_cache()
+
+    def _rebuild_cache(self) -> None:
+        lv = self.level
+        self._val_cache = {
+            (k, m, iv): calc_stat(k, self.race[k], iv, m, level=lv)
             for k in STATS for m in (0.9, 1.0, 1.2) for iv in range(0, 61)
         }
+
+    def set_level(self, new_level: int) -> None:
+        lv = max(1, int(new_level or 60))
+        if lv != self.level:
+            self.level = lv
+            self._rebuild_cache()
 
     def _active_mults(self, stat: str, natures: set[str] | None = None) -> set[float]:
         ns = self.possible_natures if natures is None else natures
@@ -140,21 +159,13 @@ class NatureEstimator:
             if not self.valid_ivs[k][m]:
                 self.valid_ivs[k][m] = set(range(0, 61))
 
-    def summary(self, usage_natures: list | None = None) -> tuple[str, str]:
+    def summary(self) -> tuple[str, str]:
         """返回 (简短性格标签, 悬浮详情提示)。"""
         ns = self.possible_natures
         if not ns:
             return "未知", ""
-        # 按 PvP 使用率排序候选性格
-        usage_pct = {name: float(pct) for name, pct in (usage_natures or [])}
-        ordered = sorted(
-            (NATURES[nid] for nid in ns),
-            key=lambda n: (-usage_pct.get(n["name"], -1.0), n["name"]),
-        )
-        names_preview = []
-        for n in ordered[:8]:
-            pct = usage_pct.get(n["name"])
-            names_preview.append(f"{n['name']}({pct:.0f}%)" if pct is not None else n["name"])
+        ordered = sorted((NATURES[nid] for nid in ns), key=lambda n: n["name"])
+        names_preview = [n["name"] for n in ordered[:8]]
         if len(ordered) > 8:
             names_preview.append(f"等{len(ordered)}种")
         tip = f"剩余可能性格({len(ordered)})：" + "、".join(names_preview)

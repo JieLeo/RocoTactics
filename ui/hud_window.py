@@ -74,7 +74,7 @@ class PetPicker(QDialog):
 
 
 class UpdateDialog(QDialog):
-    """数据更新入口：手动填入本地游戏 Pak 路径后一键解包并更新基础表、协议库与可选热门配招，更新后热重载。"""
+    """数据更新入口：手动填入本地游戏 Pak 路径后一键解包并更新基础表与协议库，更新后热重载。"""
     sig_prog = pyqtSignal(int, int)
     sig_status = pyqtSignal(str)
     sig_done = pyqtSignal(dict)
@@ -110,11 +110,8 @@ class UpdateDialog(QDialog):
         lay.addLayout(pak_row)
 
         opt_row = QHBoxLayout()
-        self.chk_usage = QCheckBox("同时在线刷新 PvP 热门配招")
-        self.chk_usage.setChecked(bool(cfg.get("sync_usage")))
         self.chk_force = QCheckBox("强制重新解包")
         self.chk_force.setToolTip("忽略本地增量缓存，从头提取数据表与协议文件")
-        opt_row.addWidget(self.chk_usage)
         opt_row.addWidget(self.chk_force)
         opt_row.addStretch(1)
         lay.addLayout(opt_row)
@@ -144,7 +141,7 @@ class UpdateDialog(QDialog):
         lay.addWidget(self.msg_lb)
 
         # 高级选项（默认折叠，保持主界面极简）
-        self.btn_adv = QPushButton("▶ 高级选项 / 在线配招接口 / 离线导入")
+        self.btn_adv = QPushButton("▶ 高级选项 / AES 密钥 / 离线导入")
         self.btn_adv.setStyleSheet("QPushButton{text-align:left;background:transparent;border:none;color:#8fb3ff;padding:2px;}")
         self.btn_adv.clicked.connect(self._toggle_advanced)
         lay.addWidget(self.btn_adv)
@@ -160,25 +157,11 @@ class UpdateDialog(QDialog):
         adv_lay.addWidget(QLabel("Pak AES 密钥（版本换钥时填写）"))
         adv_lay.addWidget(self.aes_edit)
 
-        self.ep_edit = QLineEdit(cfg.get("endpoint") or updater.DEFAULT_USAGE_API)
-        self.ep_edit.setPlaceholderText("在线 PvP 统计接口 URL")
-        self.tok_edit = QLineEdit(cfg.get("token") or "")
-        self.tok_edit.setPlaceholderText("在线统计接口鉴权 Token（选填，401 时需填写）")
-        self.tok_edit.setEchoMode(QLineEdit.Password)
-        adv_lay.addWidget(QLabel("在线 PvP 统计接口"))
-        adv_lay.addWidget(self.ep_edit)
-        adv_lay.addWidget(self.tok_edit)
-
         row_loc = QHBoxLayout()
-        self.btn_api = QPushButton("仅拉取热门配招")
-        self.btn_api.clicked.connect(self._start_api_only)
-        b_usage = QPushButton("导入配招 JSON…")
-        b_usage.clicked.connect(self._import_usage)
         b_auth = QPushButton("导入已解包目录…")
         b_auth.clicked.connect(self._import_auth)
-        row_loc.addWidget(self.btn_api)
-        row_loc.addWidget(b_usage)
         row_loc.addWidget(b_auth)
+        row_loc.addStretch(1)
         adv_lay.addLayout(row_loc)
         lay.addWidget(self.adv_box)
 
@@ -195,36 +178,30 @@ class UpdateDialog(QDialog):
     def _toggle_advanced(self):
         vis = not self.adv_box.isVisible()
         self.adv_box.setVisible(vis)
-        self.btn_adv.setText(("▼" if vis else "▶") + " 高级选项 / 在线配招接口 / 离线导入")
+        self.btn_adv.setText(("▼" if vis else "▶") + " 高级选项 / AES 密钥 / 离线导入")
         self.adjustSize()
 
     def _refresh_info(self):
         s = updater.db_summary(self.db.path)
-        u_ts = s["meta"].get("usage_updated_at") or "初始内置"
         d_ts = s["meta"].get("paks_updated_at") or s["meta"].get("data_updated_at") or "初始内置"
         exe_ok = paths.unpacker_exe().is_file()
         engine = "<span style='color:#4cd964'>就绪</span>" if exe_ok else "<span style='color:#ff7a7a'>缺失 tools/NrcUnpack.exe</span>"
         self.info_lb.setText(
-            f"当前本地库：精灵 <b>{s['pets']}</b> · 技能 <b>{s['skills']}</b> · Buff <b>{s['buffs']}</b> · "
-            f"热门配招 <b>{s['pvp_usage']}</b><br>"
-            f"<span style='color:#9aa3b8'>基础表：{d_ts} ｜ 热门配招：{u_ts} ｜ 解包引擎：{engine}</span>"
+            f"当前本地库：精灵 <b>{s['pets']}</b> · 技能 <b>{s['skills']}</b> · Buff <b>{s['buffs']}</b><br>"
+            f"<span style='color:#9aa3b8'>基础表：{d_ts} ｜ 解包引擎：{engine}</span>"
         )
 
     def _save_form_config(self) -> dict:
         cfg = {
             "paks_path": self.pak_edit.text().strip(),
             "aes_key": self.aes_edit.text().strip(),
-            "sync_usage": self.chk_usage.isChecked(),
-            "endpoint": self.ep_edit.text().strip() or updater.DEFAULT_USAGE_API,
-            "token": self.tok_edit.text().strip(),
-            "team_type": 2,
         }
         updater.save_update_config(cfg)
         return cfg
 
     def _set_busy(self, busy: bool):
         self._running = busy
-        for w in (self.btn_one_click, self.btn_api, self.btn_browse_dir, self.btn_browse_apk, self.pak_edit):
+        for w in (self.btn_one_click, self.btn_browse_dir, self.btn_browse_apk, self.pak_edit):
             w.setEnabled(not busy)
         self.btn_cancel.setVisible(busy)
         self.prog.setVisible(busy)
@@ -254,16 +231,6 @@ class UpdateDialog(QDialog):
         if self.on_updated:
             self.on_updated()
 
-    def _import_usage(self):
-        path, _ = QFileDialog.getOpenFileName(self, "选择热门配招统计 JSON", "", "JSON (*.json)")
-        if not path:
-            return
-        try:
-            r = updater.import_usage_json(path, self.db.path)
-            self._finish_reload(f"导入成功：更新 {r['updated']} 只精灵的热门配招与性格统计")
-        except Exception as e:
-            self.msg_lb.setText(f"导入失败：{e}")
-
     def _import_auth(self):
         d = QFileDialog.getExistingDirectory(self, "选择已解包目录（Bin 目录或 petbase.json 目录）")
         if not d:
@@ -277,8 +244,8 @@ class UpdateDialog(QDialog):
 
     def _start_one_click(self):
         cfg = self._save_form_config()
-        if not cfg["paks_path"] and not cfg["sync_usage"]:
-            self.msg_lb.setText("请先填写本地游戏 Paks 目录（或勾选「同时在线刷新 PvP 热门配招」）")
+        if not cfg["paks_path"]:
+            self.msg_lb.setText("请先填写本地游戏 Paks 目录")
             return
         self._cancel = False
         self._set_busy(True)
@@ -289,9 +256,6 @@ class UpdateDialog(QDialog):
             res = updater.one_click_update(
                 paks_path=cfg["paks_path"],
                 aes_key=cfg["aes_key"],
-                sync_usage=cfg["sync_usage"],
-                endpoint=cfg["endpoint"],
-                token=cfg["token"],
                 force_unpack=force_unpack,
                 db_path=self.db.path,
                 on_progress=lambda i, t: self.sig_prog.emit(i, t),
@@ -301,27 +265,6 @@ class UpdateDialog(QDialog):
             self.sig_done.emit(res)
 
         threading.Thread(target=run, daemon=True, name="roco_one_click_update").start()
-
-    def _start_api_only(self):
-        cfg = self._save_form_config()
-        self._cancel = False
-        self._set_busy(True)
-        self.msg_lb.setText("正在请求在线配招接口…")
-
-        def run():
-            res = updater.one_click_update(
-                paks_path="",
-                sync_usage=True,
-                endpoint=cfg["endpoint"],
-                token=cfg["token"],
-                db_path=self.db.path,
-                on_progress=lambda i, t: self.sig_prog.emit(i, t),
-                on_status=lambda s: self.sig_status.emit(s),
-                cancel_check=lambda: self._cancel,
-            )
-            self.sig_done.emit(res)
-
-        threading.Thread(target=run, daemon=True, name="roco_usage_update").start()
 
     def _on_prog(self, i: int, total: int):
         if total > 0:
@@ -343,9 +286,6 @@ class UpdateDialog(QDialog):
                 f"Pak 同步成功（挂载 {p['mounted_vfs']} 包）：精灵 {p['pets']} / 技能 {p['skills']} / Buff {p['buffs']}"
                 + (f" / 协议实体 {p['rkpp_entities']}" if p.get("rkpp_entities") else "")
             )
-        if res.get("usage") and not res["usage"].get("error"):
-            u = res["usage"]
-            parts.append(f"热门配招更新 {u['updated']} 只")
         if res.get("warnings"):
             parts.append("<span style='color:#ffc34d'>" + "；".join(res["warnings"]) + "</span>")
         self._finish_reload("<br>".join(parts) if parts else "更新完成")
@@ -788,9 +728,10 @@ class HudWindow(QWidget):
         head_px = self.font_px + 2
         sub_px = max(9, self.font_px - 1)
         if en:
+            en_lv = f' <span style="background:#1f3d4f;color:#6fd3ff;border-radius:3px;padding:0 4px;font-size:{sub_px}px;">Lv.{en["level"]}</span>' if en.get("level") and en["level"] != 60 else ""
             tr_tag = f' <span style="background:#2d3b55;color:#a9d1ff;border-radius:3px;padding:0 4px;font-size:{sub_px}px;">{en["trait_name"]}</span>' if en.get("trait_name") else ""
             nat_txt = en.get("nature_tag") or en.get("hp_hint") or ""
-            self.en_head.setText(f'<b style="font-size:{head_px}px">敌 {en["name"]}</b> {type_html(en["types"])}{tr_tag}'
+            self.en_head.setText(f'<b style="font-size:{head_px}px">敌 {en["name"]}</b>{en_lv} {type_html(en["types"])}{tr_tag}'
                                  + (f' <span style="color:#9aa3b8">{nat_txt}</span>' if nat_txt else "")
                                  + ("  <span style='color:#ff9a9a'>弱点 " + " ".join(f"{e}×{m:g}" for e, m in en.get("weak", [])[:3]) + "</span>" if en.get("weak") else ""))
             tips = []
@@ -817,15 +758,16 @@ class HudWindow(QWidget):
         self.en_stats.setStyleSheet(f"color:#c7cfe0;font-size:{sub_px}px;")
         for i, c in enumerate(self.en_slots):
             sl = s["enemy_slots"][i] if i < len(s["enemy_slots"]) else None
-            c.show_skill(sl["name"], sl["element"], sl["revealed"], sl["pct"], sl.get("preview")) if sl else c.show_empty()
+            c.show_skill(sl["name"], sl["element"], True, sl.get("preview")) if sl else c.show_empty()
         notes_txt = "；".join(en["notes"][-2:]) if en and en["notes"] else ""
         self.en_notes.setText(notes_txt)
         self.en_notes.setVisible(bool(notes_txt))
         self.en_roster.set_team([p for p in s["enemy_team"] if p])
 
         if my:
+            my_lv = f' <span style="background:#1f3d4f;color:#6fd3ff;border-radius:3px;padding:0 4px;font-size:{sub_px}px;">Lv.{my["level"]}</span>' if my.get("level") and my["level"] != 60 else ""
             my_tr = f' <span style="background:#2d3b55;color:#a9d1ff;border-radius:3px;padding:0 4px;font-size:{sub_px}px;">{my["trait_name"]}</span>' if my.get("trait_name") else ""
-            self.my_head.setText(f'<b style="font-size:{head_px}px">我 {my["name"]}</b> {type_html(my["types"])}{my_tr}')
+            self.my_head.setText(f'<b style="font-size:{head_px}px">我 {my["name"]}</b>{my_lv} {type_html(my["types"])}{my_tr}')
             self.my_head.setToolTip(f'{my["trait_name"]}：{my["trait_desc"]}' if my.get("trait_name") else "")
             self.my_hp.set_values(my["hp"], my["max_hp"], my["energy"], my["alive"], my.get("shield", 0))
             my_b = self._buffs_html(my["buffs"])
@@ -842,7 +784,7 @@ class HudWindow(QWidget):
             parts = []
             for t in s["threats"]:
                 rng = str(t["min"]) if t["min"] == t["max"] else f'{t["min"]}-{t["max"]}'
-                parts.append(f'{t["name"]}{"" if t.get("revealed") else "?"} {rng}({t["ko"]})')
+                parts.append(f'{t["name"]} {rng}({t["ko"]})')
             self.threat_lb.setText("<span style='color:#ff9a9a'>⚠ 对方威胁</span> " + "；".join(parts))
             self.threat_lb.show()
         else:

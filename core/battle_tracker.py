@@ -41,6 +41,9 @@ class PetState:
     hp_hint: str = ""
     seen_active: bool = False
     notes: list = field(default_factory=list)
+    base_level: int = DEFAULT_LEVEL
+    level_gained: int = 0
+    max_energy: int = 10
 
     @property
     def all_types(self) -> tuple:
@@ -88,13 +91,19 @@ class BattleTracker:
 
     def _pet_state(self, side: str, p: dict, slot: int, *, observed_hp: bool = True) -> PetState:
         pet = self.db.get_pet(p.get("pet_id")) or (self.db.find_pet(p.get("name", "")) if p.get("name") else None)
-        ps = PetState(side=side, slot=slot, pet_id=p.get("pet_id") or (pet.id if pet else None),
-                      name=p.get("name") or (pet.name if pet else "?"), level=p.get("level") or DEFAULT_LEVEL,
-                      pet=pet, types=tuple(p.get("types") or (pet.types if pet else ())))
+        base_lv = int(p.get("base_level") or p.get("level") or DEFAULT_LEVEL)
+        eff_lv = int(p.get("level") or base_lv)
+        ps = PetState(
+            side=side, slot=slot, pet_id=p.get("pet_id") or (pet.id if pet else None),
+            name=p.get("name") or (pet.name if pet else "?"),
+            level=eff_lv, base_level=base_lv, level_gained=max(0, eff_lv - base_lv),
+            pet=pet, types=tuple(p.get("types") or (pet.types if pet else ())),
+        )
         ps.max_hp = int(p.get("max_hp") or 0)
         ps.cur_hp = int(p.get("current_hp") if p.get("current_hp") is not None else ps.max_hp)
         ps.shield = max(0, int(p.get("shield") or 0))
         ps.energy = p.get("energy")
+        ps.max_energy = int(p.get("max_energy") or (pet.max_energy if pet else 10))
         ps.extra_types = tuple(p.get("extra_types") or ())
         # 敌方技能槽绝不由进场/状态包预填，只记录本局实际释放过的主动技能
         ps.skills = [int(x) for x in (p.get("skills") or [])][:4] if side == "my" else []
@@ -106,24 +115,42 @@ class BattleTracker:
         if side == "enemy":
             self._init_ranges(ps, observed_hp=observed_hp)
         if ps.pet and ps.max_hp:
-            ps.hp_hint = st.hp_nature_hint(ps.pet.race["hp"], ps.max_hp)
+            ps.hp_hint = st.hp_nature_hint(ps.pet.race["hp"], ps.max_hp, level=ps.level)
         return ps
 
     def _init_ranges(self, ps: PetState, *, observed_hp: bool = True) -> None:
         if not ps.pet or ps.known:
             return
-        if (ps.level or DEFAULT_LEVEL) == DEFAULT_LEVEL:
-            ps.estimator = st.NatureEstimator(ps.pet.race)
-            if observed_hp and ps.max_hp:
-                ps.estimator.observe_max_hp(ps.max_hp)
-            ps.ranges = ps.estimator.ranges()
+        lv = max(1, int(ps.level or DEFAULT_LEVEL))
+        ps.estimator = st.NatureEstimator(ps.pet.race, level=lv)
+        if observed_hp and ps.max_hp:
+            ps.estimator.observe_max_hp(ps.max_hp)
+        ps.ranges = ps.estimator.ranges()
+
+    def _apply_level_update(self, ps: PetState, new_level: int, *, has_server_stats: bool = False) -> None:
+        """同步局内临时等级变化（含 >60 级），并联动刷新面板区间与已知面板。"""
+        lv = max(1, int(new_level or DEFAULT_LEVEL))
+        old_lv = max(1, int(ps.level or DEFAULT_LEVEL))
+        if lv == old_lv:
             return
-        ps.estimator = None
-        for k in STATS:
-            if k == "hp":
-                continue
-            race = ps.pet.race[k]
-            ps.ranges[k] = [st.calc_stat(k, race, 0, 0.9), st.calc_stat(k, race, 60, 1.2)]
+        if lv > old_lv:
+            ps.level_gained += (lv - old_lv)
+        ps.level = lv
+        if ps.estimator is not None:
+            ps.estimator.set_level(lv)
+            ps.ranges = ps.estimator.ranges()
+        elif ps.known and not has_server_stats:
+            # 协议仅下发 temp_level 未附带新 battle_attr 时，按官方等级系数等比更新我方已知面板
+            hp_ratio = (lv + 25) / (old_lv + 25)
+            st_ratio = (lv + 50) / (old_lv + 50)
+            for k in list(ps.known.keys()):
+                v = ps.known[k]
+                if k == "hp":
+                    ps.known[k] = max(1, int(round((v - 100) * hp_ratio + 100)))
+                else:
+                    ps.known[k] = max(1, int(round((v - 50) * st_ratio + 50)))
+        if ps.pet and ps.max_hp:
+            ps.hp_hint = st.hp_nature_hint(ps.pet.race["hp"], ps.max_hp, level=ps.level)
 
     def clear_buffs(self, side: str | None = None) -> None:
         with self.lock:
@@ -220,11 +247,19 @@ class BattleTracker:
                 ps.cur_hp = ps.max_hp
             if side == "my":
                 ps.known = st.calc_stats(pet.race)
-                ps.skills = [s[0] for s in self.db.pet_usage(pet.id)["skills"]][:4]
+                ps.skills = self._default_skill_pick(pet)
             self.team[side][idx] = ps
             if self.active[side] is None:
                 self.active[side] = idx
             self.version += 1
+
+    def _default_skill_pick(self, pet: Pet, n: int = 4) -> list[int]:
+        """手动补录我方精灵时，从学习池挑选默认 4 个技能：优先高威力攻击技，其次其余技能。"""
+        pool = [self.db.get_skill(s) for s in pet.skill_pool]
+        pool = [s for s in pool if s is not None]
+        atk = sorted((s for s in pool if s.category in ("physical", "magical") and s.power > 0), key=lambda s: -s.power)
+        rest = [s for s in pool if s not in atk]
+        return [s.id for s in (atk + rest)[:n]]
 
     def set_nature(self, side: str, idx: int, nature_id: str) -> None:
         """手动设定对手性格 → 面板收窄到该性格（个体 0..60）。"""
@@ -241,7 +276,10 @@ class BattleTracker:
                     if k == "hp":
                         continue
                     m = nature_multiplier(nature_id, k)
-                    ps.ranges[k] = [st.calc_stat(k, ps.pet.race[k], 0, m), st.calc_stat(k, ps.pet.race[k], 60, m)]
+                    ps.ranges[k] = [
+                        st.calc_stat(k, ps.pet.race[k], 0, m, level=ps.level or DEFAULT_LEVEL),
+                        st.calc_stat(k, ps.pet.race[k], 60, m, level=ps.level or DEFAULT_LEVEL),
+                    ]
             self.version += 1
 
     # ------------------------------------------------------------ 事件
@@ -351,10 +389,12 @@ class BattleTracker:
                     if is_evolve:
                         ps.known.clear()
                         self._note(f"{'我方' if side == 'my' else '敌方'}进化为 {ps.name}")
-            if ev.get("stats") and (is_evolve or not ps.known):
+            has_srv_stats = bool(ev.get("stats") and len(ev["stats"]) >= 6 and all(isinstance(x, (int, float)) and x > 0 for x in ev["stats"][:6]))
+            if ev.get("level"):
+                self._apply_level_update(ps, int(ev["level"]), has_server_stats=has_srv_stats)
+            if has_srv_stats and (is_evolve or refresh_skills or not ps.known or ev.get("level")):
                 stats = ev["stats"]
-                if len(stats) >= 6 and all(isinstance(x, (int, float)) and x > 0 for x in stats[:6]):
-                    ps.known = dict(zip(_STAT_ORDER, (int(x) for x in stats[:6])))
+                ps.known = dict(zip(_STAT_ORDER, (int(x) for x in stats[:6])))
             if ev.get("skills") and side == "my" and (refresh_skills or not ps.skills):
                 ps.skills = [int(x) for x in ev["skills"]][:4]
             if ev.get("extra_types") is not None:
@@ -362,7 +402,7 @@ class BattleTracker:
             if ev.get("max_hp"):
                 ps.max_hp = int(ev["max_hp"])
                 if ps.pet:
-                    ps.hp_hint = st.hp_nature_hint(ps.pet.race["hp"], ps.max_hp)
+                    ps.hp_hint = st.hp_nature_hint(ps.pet.race["hp"], ps.max_hp, level=ps.level)
                     if side == "enemy" and ps.estimator is not None:
                         if ps.estimator.observe_max_hp(ps.max_hp):
                             ps.ranges = ps.estimator.ranges()
@@ -378,6 +418,8 @@ class BattleTracker:
                 ps.shield = max(0, int(ev["shield"]))
             if ev.get("energy") is not None:
                 ps.energy = int(ev["energy"])
+            if ev.get("max_energy") is not None:
+                ps.max_energy = max(1, int(ev["max_energy"]))
             if has_server_buffs:
                 ps.buffs.clear()
                 self._apply_buffs_init(ps, ev["buffs"])
@@ -393,6 +435,26 @@ class BattleTracker:
                 side, new_idx, rest_idx=rest_idx, incoming_has_server_buffs=has_server_buffs
             )
             self._note(f"{'我方' if side == 'my' else '敌方'}上场 {ps.name}")
+
+    def _on_level_change(self, ev: dict) -> None:
+        side, slot = ev["side"], ev.get("slot")
+        ps, _ = self._resolve_pet(side, slot)
+        new_lv = ev.get("level")
+        if ps and new_lv:
+            old_lv = ps.level
+            self._apply_level_update(ps, int(new_lv))
+            if ps.level != old_lv:
+                self._note(f"{'我方' if side == 'my' else '敌方'}{ps.name} 等级变为 Lv.{ps.level}")
+
+    def _on_energy_sync(self, ev: dict) -> None:
+        side, slot = ev["side"], ev.get("slot")
+        ps, _ = self._resolve_pet(side, slot)
+        if not ps:
+            return
+        if ev.get("max_energy") is not None:
+            ps.max_energy = max(1, int(ev["max_energy"]))
+        if ev.get("energy") is not None:
+            ps.energy = int(ev["energy"])
 
     def _on_skills_update(self, ev: dict) -> None:
         side, slot = ev["side"], ev.get("slot")
@@ -520,6 +582,8 @@ class BattleTracker:
         sk = self.db.get_skill(ev.get("skill_id"))
         if ev.get("energy_after") is not None and ps:
             ps.energy = int(ev["energy_after"])
+        elif ev.get("actual_cost_energy") is not None and ps and ps.energy is not None:
+            ps.energy = max(0, int(ps.energy) - int(ev["actual_cost_energy"]))
         if is_non_active or is_interupt:
             # 入场预演、被动/反击技能或被打断的招式：不计入对手 4 技能槽、不参与先后手速度推断
             return
@@ -621,8 +685,12 @@ class BattleTracker:
     # ------------------------------------------------------------ 推算
     def _buff_pct(self, ps: PetState, key: str, *, move_element: str | None = None) -> float:
         total = 0.0
+        cur_lv = ps.level or DEFAULT_LEVEL
         for bid, n in ps.buffs.items():
             mods = self.db.buff_mods(bid)
+            max_lv = mods.get("maxTargetLevel")
+            if max_lv is not None and cur_lv >= int(max_lv):
+                continue
             if move_element is not None:
                 allowed = mods.get("allowedMoveTypes")
                 if allowed:
@@ -657,7 +725,7 @@ class BattleTracker:
             lo, hi = ps.ranges[stat]
             return lo, hi, lo == hi
         if ps.pet:
-            v = st.calc_stat(stat, ps.pet.race[stat], 60, 1.0)
+            v = st.calc_stat(stat, ps.pet.race[stat], 60, 1.0, level=ps.level or DEFAULT_LEVEL)
             return v, v, False
         return 100, 100, False
 
@@ -695,7 +763,7 @@ class BattleTracker:
         if te.effective_power_pct:
             o["effectivePowerPercent"] = te.effective_power_pct
         pp = self._buff_pct(att, "powerPercent", move_element=te.move_element)
-        tk = self._buff_pct(tgt, "damageTakenPercent")
+        tk = self._buff_pct(tgt, "damageTakenPercent", move_element=te.move_element)
         steps = [x for x in (pp, tk, *te.dmg_mult_percents) if x]
         if steps:
             o["damageMultiplierPercents"] = steps
@@ -901,8 +969,7 @@ class BattleTracker:
             visible_buffs.append({"id": b, "name": bname, "n": n, "scope": self._buff_scope(b)})
         nature_tag, nature_tip = ("", "")
         if ps.estimator is not None:
-            usage_nats = self.db.pet_usage(ps.pet_id)["natures"] if ps.pet_id is not None else []
-            nature_tag, nature_tip = ps.estimator.summary(usage_nats)
+            nature_tag, nature_tip = ps.estimator.summary()
         v = {"idx": idx, "name": ps.name, "pet_id": ps.pet_id, "types": list(all_types), "level": ps.level,
              "hp": ps.cur_hp, "max_hp": ps.max_hp, "shield": ps.shield, "energy": ps.energy, "alive": ps.alive, "active": active,
              "buffs": visible_buffs,
@@ -941,22 +1008,10 @@ class BattleTracker:
         for sid in en.skills:
             sk = self.db.get_skill(sid)
             item = {"id": sid, "name": sk.name if sk else str(sid), "element": sk.element if sk else "",
-                    "revealed": True, "pct": None}
+                    "revealed": True}
             if me is not None:
                 item["preview"] = self._skill_preview(en, me, sid)
             slots.append(item)
-        if en.pet_id is not None:
-            have = set(en.skills)
-            for sid, name, pct in self.db.pet_usage(en.pet_id)["skills"]:
-                if len(slots) >= 4:
-                    break
-                if sid in have:
-                    continue
-                sk = self.db.get_skill(sid)
-                item = {"id": sid, "name": name, "element": sk.element if sk else "", "revealed": False, "pct": pct}
-                if me is not None:
-                    item["preview"] = self._skill_preview(en, me, sid)
-                slots.append(item)
         return slots
 
     def _speed_verdict(self, me: PetState, en: PetState) -> dict:
@@ -973,10 +1028,9 @@ class BattleTracker:
     def _threats(self, en: PetState, me: PetState) -> list:
         out = []
         for slot in self._enemy_slots(en):
-            if slot["revealed"] or (slot["pct"] or 0) >= 30:
-                p = self._skill_preview(en, me, slot["id"])
-                if p.get("max") is not None:
-                    p["revealed"] = slot["revealed"]
-                    out.append(p)
+            p = self._skill_preview(en, me, slot["id"])
+            if p.get("max") is not None:
+                p["revealed"] = True
+                out.append(p)
         out.sort(key=lambda x: -(x.get("max") or 0))
         return out[:2]

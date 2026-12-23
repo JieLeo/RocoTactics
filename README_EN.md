@@ -7,8 +7,8 @@ A lightweight, transparent always-on-top PvP HUD assistant for *Roco Kingdom: Wo
 ## Features
 
 - **Transparent Always-on-Top HUD**: Draggable, 4-edge resizable, collapsible, adjustable opacity and font size, with global hotkeys `F8` (show/hide) and `F9` (click-through toggle).
-- **Real-Time Battle Sync**: Passively parses local game traffic to track 6v6 teams, HP, shields, energy, weather, switches/replacements, in-battle evolutions/revives, and 3-tier Buff lifecycles (temporary buffs cleared on switch, persistent pet buffs such as Freeze, and field/area marks inherited on switch).
-- **Deterministic Damage & Stat Narrowing**: Float32 deterministic damage engine showing exact damage ranges, type effectiveness, and KO verdicts for your 4 skills, while automatically narrowing opponent attack/defense/speed ranges from observed damage and turn order (filtering out crits, shields, defensive stances, and passive/counter triggers).
+- **Real-Time Battle Sync**: Passively parses local game traffic to track 6v6 teams, HP, shields, energy (including dynamic max energy), weather, in-battle temporary levels (including levels above 60), switches/replacements, revives, in-battle evolutions, and 3-tier Buff lifecycles (temporary buffs cleared on switch, persistent pet buffs cleared only on KO such as Freeze, and field/area marks inherited on switch).
+- **Deterministic Damage & Joint Nature/Stat Narrowing**: Float32 deterministic damage engine with arbitrary-level stat formulas (dynamically rescaling on in-battle level changes) showing exact damage ranges, type effectiveness, and KO verdicts for your 4 skills. Jointly narrows opponent natures (31 natures × 0–60 discrete IVs) and stat ranges from observed HP, damage, and turn order, while keeping uncast enemy skill slots blank (no guesswork).
 - **One-Click Local Pak Data Update**: Open `≡` → **Update Data** and enter your local `Win64\NRC\Content\Paks` folder (or game install root / Android `.apk`) to incrementally extract and update pets, skills, buffs, and protocol schemas in seconds—no waiting for a new release.
 
 ## Quick Start
@@ -17,12 +17,12 @@ A lightweight, transparent always-on-top PvP HUD assistant for *Roco Kingdom: Wo
 
 1. Download the latest `RocoTactics-win64-v*.zip` from the **Releases** page and extract it anywhere.
 2. Launchers included:
-   - `启动_演示模式.bat`: Offline 6v6 demo battle (no game client required).
    - `启动_管理员抓包.bat`: Automatically requests Administrator privileges and starts live packet capture (requires [Npcap](https://npcap.com/)).
+   - `启动_演示模式.bat`: Offline 6v6 demo battle (no game client required).
    - `RocoTactics.exe`: Opens the HUD directly (manual calculation or one-click data update via the `≡` menu).
-   - `一键更新数据.bat` / `RocoTacticsUpdater.exe`: CLI one-click local data updater.
+   - `一键更新数据.bat` / `RocoTacticsUpdater.exe`: One-click local game data updater.
 
-For detailed UI walkthroughs, see [操作指南.md](操作指南.md) (Chinese).
+For a player-friendly UI walkthrough, see [操作指南.md](操作指南.md) (Chinese).
 
 ### Option 2: Run from Source
 
@@ -43,9 +43,9 @@ For detailed UI walkthroughs, see [操作指南.md](操作指南.md) (Chinese).
 ```powershell
 # First publish tools/nrc_unpack_src/ to tools/NrcUnpack.exe (requires .NET 10 SDK & CUE4Parse rocom branch)
 pip install pyinstaller
-python scripts/build_release.py --version 1.0.0
+python scripts/build_release.py --version 1.1.0
 ```
-Outputs are generated under `release/RocoTactics/` and `release/RocoTactics-win64-v1.0.0.zip`.
+Outputs are generated under `release/RocoTactics/` and `release/RocoTactics-win64-v1.1.0.zip`.
 
 ## Credits & References
 

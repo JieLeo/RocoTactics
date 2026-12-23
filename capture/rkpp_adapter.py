@@ -87,6 +87,36 @@ def _decode_name(v: Any) -> str:
 # ---------------------------------------------------------------------------
 # 协议摘要 + Schema 解码 → 规范化 BattleTracker 事件
 # ---------------------------------------------------------------------------
+def _extract_active_skills(raw_list) -> list[int]:
+    """从 PetSkillRoundData 列表提取有效在槽技能，过滤被克隆替换的 ORIGIN(1) 冗余占位。"""
+    entries = [sr for sr in _as_list(raw_list) if isinstance(sr, dict)]
+    if not entries:
+        return []
+    cloned_srcs: set[int] = set()
+    cloned_pos: set[int] = set()
+    for sr in entries:
+        st_val = _iv(sr.get("skill_change_status"))
+        if st_val == 2:
+            src = _norm_skill_id(sr.get("change_src_skill") or sr.get("original_skill_id"))
+            if src:
+                cloned_srcs.add(src)
+            pos = _iv(sr.get("pos"))
+            if pos is not None:
+                cloned_pos.add(pos)
+    skills: list[int] = []
+    for sr in entries:
+        sid = _norm_skill_id(sr.get("skill_id") or sr.get("id"))
+        if not sid:
+            continue
+        st_val = _iv(sr.get("skill_change_status"))
+        pos = _iv(sr.get("pos"))
+        if st_val == 1 and (sid in cloned_srcs or (pos is not None and pos in cloned_pos)):
+            continue
+        if sid not in skills:
+            skills.append(sid)
+    return skills
+
+
 class EventConverter:
     def __init__(self):
         self.my_pet_ids: set[int] = set()
@@ -165,7 +195,9 @@ class EventConverter:
         base_id = (_iv(inside.get("base_conf_id")) or _iv(common.get("base_conf_id"))
                    or _iv(inside.get("conf_id")) or _iv(common.get("conf_id")))
         name = _decode_name(inside.get("name")) or _decode_name(common.get("name")) or ""
-        level = _iv(common.get("level")) or 60
+        base_level = _iv(common.get("level")) or 60
+        temp_level = _iv(inside.get("temp_level")) or 0
+        level = temp_level if temp_level > 0 else base_level
         pos = _iv(inside.get("pos")) or 0
         is_entered = bool(inside.get("is_entered")) or pos > 0
 
@@ -181,18 +213,13 @@ class EventConverter:
         else:
             cur_hp = max(0, raw_hp)
 
+        max_energy = _iv(inside.get("max_energy"))
         energy = _iv(common.get("energy"))
-        if energy is None and inside.get("max_energy") is not None:
-            energy = _iv(inside.get("max_energy"))
+        if energy is None and max_energy is not None:
+            energy = max_energy
 
-        # 技能列表：优先 skill_round_data，其次 common.skill.skill_data(is_equipped)
-        skills: list[int] = []
-        for sr in _as_list(inside.get("skill_round_data")):
-            if not isinstance(sr, dict):
-                continue
-            sid = _norm_skill_id(sr.get("skill_id") or sr.get("id"))
-            if sid and sid not in skills:
-                skills.append(sid)
+        # 技能列表：优先 skill_round_data（过滤克隆冗余），其次 common.skill.skill_data(is_equipped)
+        skills: list[int] = _extract_active_skills(inside.get("skill_round_data"))
         if not skills and isinstance(common.get("skill"), dict):
             for sd in _as_list(common["skill"].get("skill_data")):
                 if isinstance(sd, dict) and sd.get("is_equipped"):
@@ -234,10 +261,12 @@ class EventConverter:
             "pet_id": base_id,
             "name": name,
             "level": level,
+            "base_level": base_level,
             "slot": slot,
             "max_hp": max_hp,
             "current_hp": cur_hp,
             "energy": energy,
+            "max_energy": max_energy,
             "stats": stats if side == "my" else [],
             "skills": skills[:4] if side == "my" else [],
             "buffs": buffs,
@@ -332,15 +361,21 @@ class EventConverter:
                 sid = _norm_skill_id(sc.get("skill_id"))
                 perform_type = _iv(sc.get("type"))  # 1=SPT_ACTIVE, 2=SPT_PASSIVE, 3=SPT_COUNTER
                 is_interupt = bool(sc.get("is_interupt"))
+                actual_cost = _iv(sc.get("actual_cost_energy"))
                 energy_after = None
                 for ps in pet_syncs:
                     if _iv(ps.get("pet_id")) == uid and ps.get("energy_result") is not None:
                         energy_after = _iv(ps.get("energy_result"))
                 if side and sid:
-                    evs.append({"kind": "skill_cast", "side": side, "slot": slot,
-                                "skill_id": sid, "energy_after": energy_after,
-                                "is_preplay": is_preplay, "perform_type": perform_type,
-                                "is_interupt": is_interupt})
+                    ev_sc: dict[str, Any] = {
+                        "kind": "skill_cast", "side": side, "slot": slot,
+                        "skill_id": sid, "energy_after": energy_after,
+                        "is_preplay": is_preplay, "perform_type": perform_type,
+                        "is_interupt": is_interupt,
+                    }
+                    if actual_cost is not None:
+                        ev_sc["actual_cost_energy"] = actual_cost
+                    evs.append(ev_sc)
 
             # 2) Buff 变化 (BPT_BUFF_CHANGE = 2)
             elif ptype == 2 and isinstance(info.get("buff_change"), dict):
@@ -480,12 +515,7 @@ class EventConverter:
                 if psk:
                     uid = _iv(psk.get("pet_id"))
                     side, slot = self._resolve_unit(uid)
-                    sk_list = []
-                    for sr in _as_list(psk.get("skills")):
-                        if isinstance(sr, dict):
-                            sid = _norm_skill_id(sr.get("skill_id") or sr.get("id"))
-                            if sid and sid not in sk_list:
-                                sk_list.append(sid)
+                    sk_list = _extract_active_skills(psk.get("skills"))
                     if side and slot is not None and sk_list:
                         evs.append({"kind": "skills_update", "side": side, "slot": slot, "skills": sk_list[:4]})
 
@@ -546,13 +576,19 @@ class EventConverter:
                         if side and slot is not None:
                             evs.append({"kind": "switch", "side": side, "slot": slot})
 
-            # 6) 通用血量/能量/护盾同步（治疗、回能、反伤、加盾等）
-            if ptype not in (1, 4, 30):
-                for ps in pet_syncs:
-                    pid = _iv(ps.get("pet_id"))
-                    side, slot = self._resolve_unit(pid)
-                    if not side or slot is None:
-                        continue
+            # 6) 通用血量/能量/护盾/临时等级/能量上限同步
+            for ps in pet_syncs:
+                pid = _iv(ps.get("pet_id"))
+                side, slot = self._resolve_unit(pid)
+                if not side or slot is None:
+                    continue
+                temp_lv = _iv(ps.get("temp_level"))
+                if temp_lv is not None and temp_lv > 0:
+                    evs.append({"kind": "level_change", "side": side, "slot": slot, "level": temp_lv})
+                max_en = _iv(ps.get("max_energy"))
+                if max_en is not None and max_en > 0:
+                    evs.append({"kind": "energy_sync", "side": side, "slot": slot, "max_energy": max_en})
+                if ptype not in (1, 4, 30):
                     hp_r = _iv(ps.get("hp_result")) if ps.get("hp_result") is not None else None
                     en_r = _iv(ps.get("energy_result")) if ps.get("energy_result") is not None else None
                     sh_r = _iv(ps.get("shield_result")) if ps.get("shield_result") is not None else None

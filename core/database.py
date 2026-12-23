@@ -74,9 +74,6 @@ class RocoDatabase:
                     "clean_on_rest": True, "is_area": False,
                 }
         self.chart: dict[tuple, float] = {(a, d): m for a, d, m in db.execute("SELECT atk,def,mult FROM type_chart")}
-        self.usage: dict[int, dict] = {}
-        for pid, nat, sk in db.execute("SELECT pet_id,natures,skills FROM pvp_usage"):
-            self.usage[pid] = {"natures": json.loads(nat), "skills": json.loads(sk)}
         db.close()
 
     # ---- 查询 ----
@@ -91,11 +88,20 @@ class RocoDatabase:
 
     def find_pet(self, name: str) -> Pet | None:
         lst = self.pets_by_name.get(name)
-        return lst[0] if lst else None
+        if not lst:
+            return None
+        for p in lst:
+            if "已废弃" not in p.name:
+                return p
+        return lst[0]
 
     def search_pets(self, text: str, limit: int = 30) -> list[Pet]:
         text = text.strip()
-        out = [p for n, l in self.pets_by_name.items() if text in n for p in l[:1]]
+        out = [
+            p for n, l in self.pets_by_name.items()
+            if text in n and "已废弃" not in n
+            for p in l[:1]
+        ]
         return out[:limit]
 
     def get_skill(self, skill_id) -> Skill | None:
@@ -125,9 +131,6 @@ class RocoDatabase:
         from .constants import ELEMENTS
         res = [(e, self.effectiveness(e, defender_types)) for e in ELEMENTS]
         return sorted([x for x in res if x[1] > 1.0], key=lambda x: -x[1])
-
-    def pet_usage(self, pet_id) -> dict:
-        return self.usage.get(int(pet_id), {"natures": [], "skills": []}) if pet_id is not None else {"natures": [], "skills": []}
 
     def buff_mods(self, buff_id) -> dict:
         b = self.buffs.get(int(buff_id)) if buff_id is not None else None

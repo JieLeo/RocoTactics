@@ -15,13 +15,14 @@ UNCERTAIN_NARROW_TRAITS = frozenset({
     200192,  # 绒粉星光（看敌方血脉）
     200193,  # 月光审判（看首领血脉）
     200285,  # 天通地明（看污染血脉）
-    200117,  # 冰钻（看敌方总能耗）
+    200117, 280040,  # 冰钻 / 烈冰钻（看敌方总能耗）
     200121,  # 迟滞（看己方其他精灵技能系别）
     200251,  # 血型吸引（看敌方携带系别数）
     200010,  # 聚魔（看己方历史用过魔攻的精灵数）
     200153, 280037,  # 蒸汽膨胀 / 蒸汽革命
     200172, 200178, 200181,  # 定向精炼 / 身经百练 / 拨浪鼓
     200148, 200247, 200312, 200337,  # 斗技 / 圣火骑士 / 光度换算 / 剪影
+    298073, 298081,  # 扭曲的愿望 / 愤怒的圣龙（特殊大幅等级/状态跃迁）
 })
 
 # 需要知道先后手顺序才能决定是否触发的特性
@@ -154,6 +155,14 @@ def eval_traits(
             eff.def_mod_override = 0.0
             eff.tags.append("小光无视防+")
 
+    # ---- 2b. 特殊技能动态威力（圣龙斩：战斗中每提升1级威力+20） ----
+    if sk.id in (7000399, 7000400):
+        lv_gained = max(0, int(getattr(att, "level_gained", 0) or 0))
+        if lv_gained > 0:
+            bonus = 20.0 * lv_gained
+            eff.flat_power_bonus += bonus
+            eff.tags.append(f"圣龙斩+{int(bonus)}")
+
     # ---- 3. 守方减伤/增伤/免疫特性 ----
     if dt == 200276:  # 小光（守方）：无视敌方攻击属性增益
         if atk_mod_pct > 0:
@@ -194,10 +203,10 @@ def eval_traits(
     elif dt == 298054:  # 金月陨星：防御增加20%
         eff.def_mod_delta += 20.0
         eff.tags.append("金月陨星防+20%")
-    elif dt == 200327 and (tgt.level or 60) < 80:  # 恶龙的奢望
+    elif dt == 200327 and (tgt.level or 60) < 80 and 23000080 not in tgt.buffs:  # 恶龙的奢望（防与 Buff 23000080 重复计算）
         eff.dmg_mult_percents.append(40.0)
         eff.tags.append("奢望易伤+40%")
-    elif dt in (200328, 280041) and (tgt.level or 60) < 80:  # 圣龙的心愿/守护
+    elif dt in (200328, 280041) and (tgt.level or 60) < 80 and not any(b in tgt.buffs for b in (23000070, 23000071)):  # 圣龙的心愿/守护
         eff.dmg_mult_percents.append(30.0)
         eff.tags.append("圣龙易伤+30%")
 

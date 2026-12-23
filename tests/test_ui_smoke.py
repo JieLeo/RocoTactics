@@ -27,7 +27,8 @@ def test_hud_demo_flow(app, tmp_path):
     assert "岚鸟" in w.en_head.text()
     assert "火神" in w.my_head.text()
     assert any(r.isVisible() for r in w.rows)
-    assert w.en_slots[0].text() != "—"
+    assert w.en_slots[0].text() != ""
+    assert w.en_slots[3].text() == ""  # 未释放技能留空白
     assert "速度" in w.en_speed.text()
     # 点击后排：立即刷新
     w.en_roster.clicked.emit(1)

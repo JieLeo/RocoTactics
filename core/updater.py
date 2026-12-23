@@ -1,4 +1,4 @@
-"""数据更新模块：支持本地 Pak 一键解包同步、已解包目录/JSON 导入，以及在线刷新 PvP 热门配招。"""
+"""数据更新模块：支持本地 Pak 一键解包同步与已解包目录导入。"""
 from __future__ import annotations
 
 import hashlib
@@ -8,9 +8,6 @@ import re
 import sqlite3
 import subprocess
 import sys
-import urllib.error
-import urllib.parse
-import urllib.request
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
@@ -21,7 +18,6 @@ from . import bin_decoder, paths
 from .constants import ELEMENT_BY_ID
 from .database import DB_PATH
 
-DEFAULT_USAGE_API = "https://wegame.shallow.ink/api/v1/games/rocom/ingame/pet/stat"
 DEFAULT_AES_KEY = "0x34254D23E47299B3B7F6C4CFDE9BD0688703446D9D8F37B2EBDDDE5B06ED5ADF"
 CONFIG_PATH = paths.config_path()
 
@@ -76,6 +72,20 @@ _BUFFBASE_ATTR_PCT = {
     36: ("magDefPercent", -1.0),
 }
 
+# ATTRIBUTE_CONF 18 系技能强化 (39..57) 与技能抗性 (58..76)
+_BUFFBASE_ELEM_ENHANCE = {
+    39: "普通", 40: "草", 41: "火", 42: "水", 43: "光",
+    45: "地", 46: "冰", 47: "龙", 48: "电", 49: "毒",
+    50: "虫", 51: "武", 52: "翼", 53: "萌", 54: "幽",
+    55: "恶", 56: "机械", 57: "幻",
+}
+_BUFFBASE_ELEM_RESIST = {
+    58: "普通", 59: "草", 60: "火", 61: "水", 62: "光",
+    64: "地", 65: "冰", 66: "龙", 67: "电", 68: "毒",
+    69: "虫", 70: "武", 71: "翼", 72: "萌", 73: "幽",
+    74: "恶", 75: "机械", 76: "幻",
+}
+
 
 def _now() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -95,10 +105,6 @@ def load_update_config(cfg_path: Path | str | None = None) -> dict:
     defaults = {
         "paks_path": "",
         "aes_key": "",
-        "sync_usage": False,
-        "endpoint": DEFAULT_USAGE_API,
-        "token": "",
-        "team_type": 2,
     }
     if p.exists():
         try:
@@ -124,7 +130,7 @@ def db_summary(db_path: Path | str | None = None) -> dict:
     try:
         counts = {
             t: db.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
-            for t in ("pets", "skills", "buffs", "pvp_usage")
+            for t in ("pets", "skills", "buffs")
         }
         meta = dict(db.execute("SELECT key, value FROM meta").fetchall())
     finally:
@@ -196,45 +202,6 @@ def resolve_paks_path(raw_path: Path | str) -> Path:
     )
 
 
-def _extract_usage_row(pid: int, item: dict) -> tuple | None:
-    if not isinstance(item, dict):
-        return None
-    if item.get("data_status") not in (None, "ok"):
-        return None
-    nat_src = item.get("nature_usage") or []
-    sk_src = item.get("skill_usage") or []
-    if not nat_src and not sk_src:
-        return None
-    nat = [(x.get("name", ""), float(x.get("percent", 0))) for x in nat_src[:5] if x.get("name")]
-    sk = [(int(x["id"]), x.get("name", ""), float(x.get("percent", 0))) for x in sk_src[:8] if x.get("id") is not None]
-    return (int(pid), json.dumps(nat, ensure_ascii=False), json.dumps(sk, ensure_ascii=False))
-
-
-def import_usage_json(json_path: Path | str, db_path: Path | str | None = None) -> dict:
-    target = Path(db_path) if db_path else paths.db_path()
-    raw = json.loads(Path(json_path).read_text(encoding="utf-8"))
-    pets = raw.get("pets") if isinstance(raw, dict) and isinstance(raw.get("pets"), dict) else raw
-    if not isinstance(pets, dict):
-        raise ValueError("JSON 格式无效：需要包含 pets 映射对象")
-    rows = []
-    for k, v in pets.items():
-        try:
-            pid = int(k)
-        except (TypeError, ValueError):
-            continue
-        r = _extract_usage_row(pid, v)
-        if r:
-            rows.append(r)
-    db = sqlite3.connect(str(target))
-    try:
-        db.executemany("INSERT OR REPLACE INTO pvp_usage VALUES(?,?,?)", rows)
-        db.execute("INSERT OR REPLACE INTO meta VALUES('usage_updated_at', ?)", (_now(),))
-        db.commit()
-    finally:
-        db.close()
-    return {"updated": len(rows)}
-
-
 def classify_buff_flags(
     buff_row: dict[str, Any] | None,
     *,
@@ -246,7 +213,7 @@ def classify_buff_flags(
 
     规则（来自游戏 BUFF_CONF 与 all.pb BuffGroupSign）：
     - `is_area = 1`：buff_groupsigns 含 26 (BGS_AREA)，或 type==4 且 type_id=='4'（场地/阵营印记，换宠留在场上）
-    - `clean_on_rest = 1`：BUFF_CONF.is_clean_when_rest 为真（离场/切宠休息时自动清除的临时 Buff）
+    - `clean_on_rest = 1`：BUFF_CONF.is_clean_when_rest == 1（离场/切宠休息时自动清除的临时 Buff；==2 为仅死亡清除，缺省为不清除）
     - `clean_on_rest = 0, is_area = 0`：跟随精灵自身的持久 Buff（如冻结、萌化、永久属性提升）
     """
     row = buff_row if isinstance(buff_row, dict) else {}
@@ -259,7 +226,7 @@ def classify_buff_flags(
         ) else 0
         if is_area:
             return (0, 1)
-        return (1 if row.get("is_clean_when_rest") else 0, 0)
+        # all.pb BuffCleanWhenRestType: 1=离场(休息)清除；2=BUFF_CLEAN_WHEN_REST_TYPE_DEAD 仅死亡清除（切宠保留，如冻结）；缺省=不清除\r\n        return (1 if row.get("is_clean_when_rest") == 1 else 0, 0)
 
     # 仅在旧版扁平 JSON 缺少原生字段时使用语义回退
     nm = name or (row.get("name") or "")
@@ -300,10 +267,14 @@ def derive_buff_mods(
         return {}
 
     acc: dict[str, float] = {}
+    allowed_types: list[str] = []
+    extra_meta: dict[str, Any] = {}
+    bdesc = _strip_tags(buff_row.get("desc") or "")
     for bbid in base_ids:
         bb = buffbase_rows.get(str(bbid))
         if not isinstance(bb, dict):
             continue
+        order = bb.get("buffbase_order")
         bp = bb.get("buffbase_param") or []
         if not isinstance(bp, list):
             continue
@@ -311,7 +282,7 @@ def derive_buff_mods(
             (entry.get("params") or []) if isinstance(entry, dict) else []
             for entry in bp
         ]
-        # 3 参数属性增减 Buff: [attr_id], [mode(0=默认/固定, 1=百分比)], [value(万分比或定值)]
+        # 1) 3 参数属性增减 Buff: [attr_id], [mode(0=默认/固定, 1=百分比)], [value(万分比或定值)]
         if len(vals) == 3 and all(len(v) >= 1 for v in vals):
             a0, a1, a2 = vals[0][0], vals[1][0], vals[2][0]
             if a0 in _BUFFBASE_ATTR_PCT and isinstance(a2, (int, float)):
@@ -322,7 +293,50 @@ def derive_buff_mods(
                     acc["speedPercent"] = acc.get("speedPercent", 0.0) + (float(a2) / 100.0)
                 elif a1 == 0:
                     acc["speedFlat"] = acc.get("speedFlat", 0.0) + float(a2)
-        # 12 参数技能威力 Buff: vals[4]=[1(百分比)/2(固定威力)], vals[5]=[数值]
+            elif a0 in _BUFFBASE_ELEM_ENHANCE and isinstance(a2, (int, float)) and a2 != 0:
+                acc["powerPercent"] = acc.get("powerPercent", 0.0) + (float(a2) / 100.0)
+                el = _BUFFBASE_ELEM_ENHANCE[a0]
+                if el not in allowed_types:
+                    allowed_types.append(el)
+            elif a0 in _BUFFBASE_ELEM_RESIST and isinstance(a2, (int, float)) and a2 != 0:
+                acc["damageTakenPercent"] = acc.get("damageTakenPercent", 0.0) - (float(a2) / 100.0)
+                el = _BUFFBASE_ELEM_RESIST[a0]
+                if el not in allowed_types:
+                    allowed_types.append(el)
+        # 2) order=11 承伤百分比修正（如 冥龙之盾 -50%、圣龙的心愿/守护 +30%、恶龙的奢望 +40%）
+        elif (
+            order == 11
+            and len(vals) >= 6
+            and vals[0] == [0]
+            and vals[1] in ([0], [2, 3])
+            and vals[2] == [0]
+            and vals[3] == [0]
+            and vals[5] == [0]
+            and len(vals[4]) == 1
+            and isinstance(vals[4][0], (int, float))
+            and vals[4][0] != 0
+            and ("受到" in bdesc or "伤害" in bdesc)
+        ):
+            acc["damageTakenPercent"] = acc.get("damageTakenPercent", 0.0) + (float(vals[4][0]) / 100.0)
+            m_lv = re.search(r"低于\s*(\d+)\s*级", bdesc)
+            if m_lv:
+                extra_meta["maxTargetLevel"] = int(m_lv.group(1))
+        # 3) order=108 固定技能威力修正（如 剪影 技能威力+20）
+        elif (
+            order == 108
+            and len(vals) >= 4
+            and vals[0] == [1]
+            and vals[2] == [1]
+            and len(vals[3]) == 1
+            and isinstance(vals[3][0], (int, float))
+            and vals[3][0] != 0
+            and "威力" in bdesc
+        ):
+            acc["flatPowerBonus"] = acc.get("flatPowerBonus", 0.0) + float(vals[3][0])
+        # 4) order=167 局内临时等级增减（如 成长的圣龙、等级提升）
+        elif order == 167 and len(vals) == 1 and len(vals[0]) == 1 and isinstance(vals[0][0], (int, float)) and vals[0][0] != 0:
+            acc["tempLevelDelta"] = acc.get("tempLevelDelta", 0.0) + float(vals[0][0])
+        # 5) 12 参数技能威力 Buff: vals[4]=[1(百分比)/2(固定威力)], vals[5]=[数值]
         elif len(vals) >= 6 and len(vals[4]) >= 1 and len(vals[5]) >= 1:
             mode, amount = vals[4][0], vals[5][0]
             # 仅对无特定元素限制的通用威力加生效（vals[0]==[0]）
@@ -332,7 +346,11 @@ def derive_buff_mods(
                 elif mode == 2:
                     acc["flatPowerBonus"] = acc.get("flatPowerBonus", 0.0) + float(amount)
 
-    return {k: _clean_num(v) for k, v in acc.items() if abs(v) > 1e-9}
+    out: dict[str, Any] = {k: _clean_num(v) for k, v in acc.items() if abs(v) > 1e-9}
+    if allowed_types and out:
+        out["allowedMoveTypes"] = allowed_types
+    out.update(extra_meta)
+    return out
 
 
 def _apply_tables_to_lite_db(
@@ -450,6 +468,8 @@ def _apply_tables_to_lite_db(
             )
             res["buffs"] = len(rows)
 
+        db.execute("DROP TABLE IF EXISTS pvp_usage")
+        db.execute("DELETE FROM meta WHERE key='usage_updated_at'")
         if any(res.values()):
             db.execute("INSERT OR REPLACE INTO meta VALUES('data_updated_at', ?)", (_now(),))
             if extra_meta:
@@ -950,81 +970,10 @@ def import_paks(
     return {**unpack_info, **parsed_res}
 
 
-def fetch_pvp_usage_api(
-    db_path: Path | str | None = None,
-    endpoint: str = DEFAULT_USAGE_API,
-    token: str = "",
-    team_type: int = 2,
-    pet_ids: list[int] | None = None,
-    timeout: float = 8.0,
-    on_progress: Callable[[int, int], None] | None = None,
-    cancel_check: Callable[[], bool] | None = None,
-) -> dict:
-    """从在线 PvP 统计接口拉取最新配招/性格使用率并增量写入数据库。"""
-    target = Path(db_path) if db_path else paths.db_path()
-    db = sqlite3.connect(str(target), timeout=15.0)
-    try:
-        if pet_ids is None:
-            pet_ids = [r[0] for r in db.execute("SELECT pet_id FROM pvp_usage ORDER BY pet_id")]
-            if not pet_ids:
-                pet_ids = [r[0] for r in db.execute("SELECT id FROM pets ORDER BY id")]
-    finally:
-        db.close()
-
-    headers = {"User-Agent": "RocoTactics/1.0", "Accept": "application/json"}
-    if token.strip():
-        headers["Authorization"] = token.strip() if " " in token.strip() else f"Bearer {token.strip()}"
-
-    rows, skipped, failed = [], 0, 0
-    total = len(pet_ids)
-    for idx, pid in enumerate(pet_ids, 1):
-        if cancel_check and cancel_check():
-            break
-        qs = urllib.parse.urlencode({"pet_id": pid, "mode": "pvp", "team_type": team_type})
-        req = urllib.request.Request(f"{endpoint}?{qs}", headers=headers)
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8", "replace"))
-            payload = data.get("data") if isinstance(data, dict) and isinstance(data.get("data"), dict) else data
-            row = _extract_usage_row(pid, payload)
-            if row:
-                rows.append(row)
-            else:
-                skipped += 1
-        except urllib.error.HTTPError as e:
-            if e.code in (401, 403):
-                return {
-                    "updated": 0, "skipped": skipped, "failed": failed + 1,
-                    "error": f"接口鉴权失败 (HTTP {e.code})：该接口需要有效的 Token / Authorization",
-                }
-            failed += 1
-        except Exception as e:
-            failed += 1
-            if failed >= 5 and not rows:
-                return {"updated": 0, "skipped": skipped, "failed": failed, "error": f"连续请求失败：{e}"}
-        if on_progress:
-            on_progress(idx, total)
-
-    if rows:
-        db = sqlite3.connect(str(target))
-        try:
-            db.executemany("INSERT OR REPLACE INTO pvp_usage VALUES(?,?,?)", rows)
-            db.execute("INSERT OR REPLACE INTO meta VALUES('usage_updated_at', ?)", (_now(),))
-            db.commit()
-        finally:
-            db.close()
-    return {"updated": len(rows), "skipped": skipped, "failed": failed, "error": ""}
-
-
 def one_click_update(
     *,
     paks_path: Path | str = "",
     aes_key: str = "",
-    sync_usage: bool = False,
-    endpoint: str = DEFAULT_USAGE_API,
-    token: str = "",
-    team_type: int = 2,
-    usage_json: Path | str = "",
     force_unpack: bool = False,
     db_path: Path | str | None = None,
     rkpp_db_path: Path | str | None = None,
@@ -1034,72 +983,26 @@ def one_click_update(
     on_status: Callable[[str], None] | None = None,
     cancel_check: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
-    """一键式全量更新入口：
-    1. 从本地游戏 Paks 目录解包并更新基础表（精灵/技能/Buff）与抓包协议库（rkpp_data.sqlite）
-    2. 可选：同步导入本地或在线 PvP 热门配招统计
-    """
-    result: dict[str, Any] = {
-        "ok": False,
-        "pak": None,
-        "usage": None,
-        "warnings": [],
-        "error": "",
-    }
-
-    has_pak = bool(str(paks_path or "").strip())
-    has_usage_json = bool(str(usage_json or "").strip())
-
-    if not has_pak and not sync_usage and not has_usage_json:
-        result["error"] = "请先填写本地游戏 Paks 目录（或勾选在线同步热门配招）"
+    """一键式全量更新入口：从本地游戏 Paks 目录解包并更新基础表（精灵/技能/Buff）与抓包协议库（rkpp_data.sqlite）。"""
+    result: dict[str, Any] = {"ok": False, "pak": None, "warnings": [], "error": ""}
+    if not str(paks_path or "").strip():
+        result["error"] = "请先填写本地游戏 Paks 目录"
         return result
-
-    if has_pak:
-        try:
-            result["pak"] = import_paks(
-                paks_path=paks_path,
-                db_path=db_path,
-                rkpp_db_path=rkpp_db_path,
-                aes_key=aes_key,
-                force=force_unpack,
-                unpacker_path=unpacker_path,
-                work_dir=work_dir,
-                on_progress=on_progress,
-                on_status=on_status,
-                cancel_check=cancel_check,
-            )
-        except Exception as e:
-            result["error"] = str(e)
-            return result
-
-    if has_usage_json:
-        try:
-            if on_status:
-                on_status("正在导入本地热门配招统计 JSON…")
-            result["usage"] = import_usage_json(usage_json, db_path=db_path)
-        except Exception as e:
-            if has_pak:
-                result["warnings"].append(f"热门配招导入失败：{e}")
-            else:
-                result["error"] = str(e)
-                return result
-    elif sync_usage:
-        if on_status:
-            on_status("正在在线拉取 PvP 热门配招统计…")
-        u_res = fetch_pvp_usage_api(
+    try:
+        result["pak"] = import_paks(
+            paks_path=paks_path,
             db_path=db_path,
-            endpoint=endpoint or DEFAULT_USAGE_API,
-            token=token,
-            team_type=team_type,
+            rkpp_db_path=rkpp_db_path,
+            aes_key=aes_key,
+            force=force_unpack,
+            unpacker_path=unpacker_path,
+            work_dir=work_dir,
             on_progress=on_progress,
+            on_status=on_status,
             cancel_check=cancel_check,
         )
-        result["usage"] = u_res
-        if u_res.get("error"):
-            if has_pak:
-                result["warnings"].append(f"在线热门配招未更新：{u_res['error']}")
-            else:
-                result["error"] = u_res["error"]
-                return result
-
+    except Exception as e:
+        result["error"] = str(e)
+        return result
     result["ok"] = True
     return result
