@@ -2,22 +2,22 @@
 
 [简体中文](README.md) | **English**
 
-A lightweight, transparent always-on-top PvP HUD assistant for *Roco Kingdom: World* (*洛克王国：世界*), built with pure Python + PyQt5 and a bundled one-click local Pak data updater.
+A lightweight, transparent always-on-top **PvP** HUD assistant for *Roco Kingdom: World* (*洛克王国：世界*), designed for 6v6 player-vs-player battles, built with pure Python + PyQt5 and a bundled one-click local Pak data updater.
 
 ## Features
 
 - **Transparent Always-on-Top HUD**: Draggable, 4-edge resizable, collapsible, adjustable opacity and font size, with global hotkeys `F8` (show/hide) and `F9` (click-through toggle).
-- **Real-Time Battle Sync**: Passively parses local game traffic to track 6v6 teams, HP, shields, energy (including dynamic max energy), weather, in-battle temporary levels (including levels above 60), switches/replacements, revives, in-battle evolutions, and 3-tier Buff lifecycles (temporary buffs cleared on switch, persistent pet buffs cleared only on KO such as Freeze, and field/area marks inherited on switch).
-- **Deterministic Damage & Joint Nature/Stat Narrowing**: Float32 deterministic damage engine with arbitrary-level stat formulas (dynamically rescaling on in-battle level changes) showing exact damage ranges, type effectiveness, and KO verdicts for your 4 skills. Jointly narrows opponent natures (31 natures × 0–60 discrete IVs) and stat ranges from observed HP, damage, and turn order, while keeping uncast enemy skill slots blank (no guesswork).
+- **Real-Time PvP Battle Sync**: Passively parses local game traffic (read-only) to track 6v6 teams, HP, energy (including dynamic max energy), weather, in-battle temporary levels (including levels above 60), switches/replacements, revives, in-battle evolutions, and 3-tier Buff lifecycles (temporary buffs cleared on switch, persistent pet buffs cleared only on KO such as Freeze, and field/area marks inherited on switch).
+- **Deterministic Damage & Joint Nature/Stat Narrowing**: Float32 deterministic damage engine with arbitrary-level stat formulas (automatically rescaling on in-battle level changes) showing damage ranges, type effectiveness, and KO verdicts for your 4 skills. Jointly narrows opponent natures (31 natures × 0–60 discrete IVs) and stat ranges from valid observed HP, damage (including 50%–90% fixed-reduction counter/defense skills), and turn order (safely skipping 100% reduction, endure-at-1HP clamps, misses, passive/counter hits, and unmodeled buffs). Opponent skill slots display only active moves actually cast in the current match, leaving uncast slots blank.
 - **One-Click Local Pak Data Update**: Open `≡` → **Update Data** and enter your local `Win64\NRC\Content\Paks` folder (or game install root / Android `.apk`) to incrementally extract and update pets, skills, buffs, and protocol schemas in seconds—no waiting for a new release.
 
 ## Quick Start
 
-### Option 1: Portable Release (Recommended, No Python/.NET Required)
+### Option 1: Portable Release (Recommended, No Installation Needed)
 
-1. Download the latest `RocoTactics-win64-v*.zip` from the **Releases** page and extract it anywhere.
+1. Download the latest `RocoTactics-win64-v*.zip` from the **Releases** page and extract it anywhere (fully portable, zero registry writes—simply delete the folder to uninstall).
 2. Launchers included:
-   - `启动_管理员抓包.bat`: Automatically requests Administrator privileges and starts live packet capture (requires [Npcap](https://npcap.com/)).
+   - `启动_管理员抓包.bat`: Requests Administrator privileges and starts live packet capture (requires [Npcap](https://npcap.com/); launch before starting the game).
    - `启动_演示模式.bat`: Offline 6v6 demo battle (no game client required).
    - `RocoTactics.exe`: Opens the HUD directly (manual calculation or one-click data update via the `≡` menu).
    - `一键更新数据.bat` / `RocoTacticsUpdater.exe`: One-click local game data updater.

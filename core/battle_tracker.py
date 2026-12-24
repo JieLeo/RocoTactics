@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import math
+import re
 import threading
 from dataclasses import dataclass, field
 
@@ -75,6 +76,7 @@ class BattleTracker:
             self.last_event = ""
             self.casts: list = []  # 本回合 (side, skill_id)
             self.defending: set[str] = set()  # 本回合进入防御姿态的阵营
+            self.defend_stance: dict[str, tuple[float | None, bool]] = {}  # side -> (固定减伤百分比或None, 是否锁1血)
             self.round_elements: set[str] = set()  # 本回合双方使用过的技能系别
             self.last_round_elements: set[str] = set()  # 上回合双方使用过的技能系别（热成像/冷光源）
             self.area_buff_ids: set[int] = set()  # 协议动态标记的 BGS_AREA(26) 场地印记 ID
@@ -354,6 +356,7 @@ class BattleTracker:
         self.round_elements.clear()
         self.casts = []
         self.defending.clear()
+        self.defend_stance.clear()
         self.phase = "选招中"
 
     def _on_weather_change(self, ev: dict) -> None:
@@ -556,6 +559,27 @@ class BattleTracker:
             self.set_active(side, self.team[side].index(ps), rest_idx=rest_idx)
             self._note(f"{'我方' if side == 'my' else '敌方'}换上 {ps.name}")
 
+    _DEFENSE_PCT_RE = re.compile(r"减伤\s*(\d+)\s*%|受到(?:的)?伤害\s*[-－]\s*(\d+)\s*%|减少\s*(\d+)\s*%[^，。；]*伤害")
+
+    @classmethod
+    def _defense_reduction_info(cls, sk) -> tuple[float | None, bool]:
+        """解析应对防御技能的固定减伤比例与是否含“致命伤保留1生命”。
+
+        返回 (reduce_pct, endure_1hp)：
+        - reduce_pct ∈ (0, 100)：可带入伤害公式进行精确反推；
+        - reduce_pct is None：如 100% 减伤（无畏之心）或无固定百分比防御技，跳过反推。
+        """
+        if sk is None:
+            return None, False
+        desc = sk.desc or ""
+        m = cls._DEFENSE_PCT_RE.search(desc)
+        if not m:
+            return None, False
+        pct = float(next(g for g in m.groups() if g is not None))
+        if pct <= 0 or pct >= 100:
+            return None, False
+        return pct, ("保留1生命" in desc)
+
     @staticmethod
     def _is_defense_skill(sk) -> bool:
         if sk is None or sk.category != "status":
@@ -600,6 +624,7 @@ class BattleTracker:
                 ps.skills.append(sk.id)
             if self._is_defense_skill(sk):
                 self.defending.add(side)
+                self.defend_stance[side] = self._defense_reduction_info(sk)
         if not (is_combo and any(s == side for s, _ in self.casts)):
             self.casts.append((side, sk.id if sk else None))
         self.phase = "结算中"
@@ -647,7 +672,26 @@ class BattleTracker:
             elif d:
                 tgt.cur_hp = max(0, tgt.cur_hp - int(d))
         sk = self.db.get_skill(ev.get("skill_id"))
-        # 仅在非暴击、非护盾吸收、非斩杀处决、非未命中、非防御减伤、非致命溢出截断、非变威力技能时反推对手面板
+        # 应对防御减伤判定：有精确固定减伤比例（50%~90%）时带入公式反推；
+        # 仅当 100% 减伤 / 无固定比例 / 血气触发锁 1 血时跳过反推。
+        extra_def_reduce = 0.0
+        defend_ok = True
+        if target_side in self.defend_stance:
+            pct, endure_1hp = self.defend_stance[target_side]
+            if pct is None or (endure_1hp and hp_after is not None and int(hp_after) <= 1):
+                defend_ok = False
+            else:
+                # 若服务端已显式挂载 2011xxxx 减伤 Buff 且已建模，不重复叠加
+                has_def_buff = bool(tgt) and any(
+                    20110000 <= int(bid) <= 20119999
+                    and isinstance(self.db.buff_mods(bid).get("damageTakenPercent"), (int, float))
+                    and self.db.buff_mods(bid)["damageTakenPercent"] < 0
+                    for bid in tgt.buffs
+                )
+                if not has_def_buff:
+                    extra_def_reduce = -float(pct)
+
+        # 仅在有效数值伤害（非异常/溢出/未知防御/变威力技能）时反推对手面板
         dmg_change = ev.get("damage_change") or 0
         can_narrow = (
             d and int(d) > 0 and tgt and att and sk
@@ -657,12 +701,12 @@ class BattleTracker:
             and not ev.get("has_shield")
             and not ev.get("execution")
             and not ev.get("is_miss")
-            and target_side not in self.defending
+            and defend_ok
             and dmg_change == 0
             and (hp_after is None or int(hp_after) > 0)
         )
         if can_narrow:
-            self._narrow(att, tgt, sk, int(d), dam_type=ev.get("dam_type"))
+            self._narrow(att, tgt, sk, int(d), dam_type=ev.get("dam_type"), extra_dmg_taken_pct=extra_def_reduce)
         tag = " 暴击" if ev.get("is_critical") else (" 护盾" if ev.get("has_shield") else (" 斩杀" if ev.get("execution") else ""))
         self._note(f"{'我方' if att_side == 'my' else '敌方'}{att.name if att else ''} 对 {tgt.name if tgt else ''} 造成 {d}{tag} 伤害")
 
@@ -804,9 +848,22 @@ class BattleTracker:
                 return True
         return False
 
-    def _narrow(self, att: PetState, tgt: PetState, sk, observed: int, *, dam_type: int | None = None) -> None:
+    def _narrow(
+        self,
+        att: PetState,
+        tgt: PetState,
+        sk,
+        observed: int,
+        *,
+        dam_type: int | None = None,
+        extra_dmg_taken_pct: float = 0.0,
+    ) -> None:
         acted_first = self._observed_acted_first(att.side)
         move_elem, opts, te = self._opts_with_traits(att, tgt, sk, acted_first=acted_first, dam_type=dam_type)
+        if extra_dmg_taken_pct:
+            steps = list(opts.get("damageMultiplierPercents") or [])
+            steps.append(float(extra_dmg_taken_pct))
+            opts["damageMultiplierPercents"] = steps
         at = att.pet.trait_id if att.pet else 0
         dt = tgt.pet.trait_id if tgt.pet else 0
         # 依赖无法观测条件，或依赖先后手但本回合先后手未知，或免疫特性，或存在未建模战斗 Buff 时跳过反推

@@ -106,15 +106,39 @@ def test_core_fixes_buff_stacks_adaptive_preplay_defense_skillid():
     tr.on_event({"kind": "skill_cast", "side": "enemy", "slot": 0, "skill_id": 7040370, "is_preplay": True})
     assert tr.active_pet("enemy").skills == [] and tr.casts == []
 
-    # 5. 目标处于防御姿态时跳过伤害反推，不误锁对手防御
-    before = list(tr.active_pet("enemy").ranges["physicalDefense"])
-    def_sk = db.find_skill("防御")
+    # 5. 目标使用固定减伤应对防御（如 防御 70%）时：带入 -70% 乘区准确反推对手防御，
+    #    而使用 100% 减伤（无畏之心）或 血气锁 1 血 时安全跳过不误锁
+    en = tr.active_pet("enemy")
+    me = tr.active_pet("my")
+    me.buffs.clear()
+    en.ranges["physicalDefense"] = list(st.stat_bounds("physicalDefense", en.pet.race["physicalDefense"])[::2])
+    en.estimator = st.NatureEstimator(en.pet.race, level=60)
+    en.ranges = en.estimator.ranges()
+    sk_fire = db.get_skill(7040370)  # 火焰箭（火，物攻）
+    true_def = st.calc_stat("physicalDefense", en.pet.race["physicalDefense"], 60, 1.0)
+    atk_val = me.known["physicalAttack"]
+    eff = db.effectiveness(sk_fire.element, en.types)
+    stab = sk_fire.element in me.types
+    obs_def_70 = dmg.damage(atk_val, true_def, sk_fire.power, eff, stab,
+                            {"attackerLevel": 60, "damageMultiplierPercents": [-70.0]})["min"]
+    before_span = en.ranges["physicalDefense"][1] - en.ranges["physicalDefense"][0]
+    def_sk = db.get_skill(7020780)  # 防御：减伤70%
     tr.on_event({"kind": "round_start", "round": 1})
     tr.on_event({"kind": "skill_cast", "side": "enemy", "slot": 0, "skill_id": def_sk.id})
     tr.on_event({"kind": "damage", "target_side": "enemy", "target_slot": 0,
                  "attacker_side": "my", "attacker_slot": 0,
-                 "damage": 15, "hp_after": 350, "skill_id": 7040370})
-    assert tr.active_pet("enemy").ranges["physicalDefense"] == before
+                 "damage": obs_def_70, "hp_after": 350, "skill_id": sk_fire.id})
+    lo_d, hi_d = en.ranges["physicalDefense"]
+    assert lo_d <= true_def <= hi_d and (hi_d - lo_d) < before_span
+
+    # 血气 (7020800) 触发锁 1 血 (hp_after==1) 跳过反推，避免截断伤害误收束
+    before_xueqi = list(en.ranges["physicalDefense"])
+    tr.on_event({"kind": "round_start", "round": 2})
+    tr.on_event({"kind": "skill_cast", "side": "enemy", "slot": 0, "skill_id": 7020800})
+    tr.on_event({"kind": "damage", "target_side": "enemy", "target_slot": 0,
+                 "attacker_side": "my", "attacker_slot": 0,
+                 "damage": 12, "hp_after": 1, "skill_id": sk_fire.id})
+    assert en.ranges["physicalDefense"] == before_xueqi
 
     # 6. 跨局 reset 清空 _speed_done_round
     tr._speed_done_round = 1
