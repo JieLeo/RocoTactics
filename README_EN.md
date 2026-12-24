@@ -43,9 +43,9 @@ For a player-friendly UI walkthrough, see [操作指南.md](操作指南.md) (Ch
 ```powershell
 # First publish tools/nrc_unpack_src/ to tools/NrcUnpack.exe (requires .NET 10 SDK & CUE4Parse rocom branch)
 pip install pyinstaller
-python scripts/build_release.py --version 1.1.0
+python scripts/build_release.py --version 1.1.1
 ```
-Outputs are generated under `release/RocoTactics/` and `release/RocoTactics-win64-v1.1.0.zip`.
+Outputs are generated under `release/RocoTactics/` and `release/RocoTactics-win64-v1.1.1.zip`.
 
 ## Credits & References
 

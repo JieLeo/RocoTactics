@@ -43,9 +43,9 @@
 ```powershell
 # 需先将 tools/nrc_unpack_src/ 发布为 tools/NrcUnpack.exe（依赖 .NET 10 SDK 与 CUE4Parse rocom 分支）
 pip install pyinstaller
-python scripts/build_release.py --version 1.1.0
+python scripts/build_release.py --version 1.1.1
 ```
-产物将生成于 `release/RocoTactics/` 与 `release/RocoTactics-win64-v1.1.0.zip`。
+产物将生成于 `release/RocoTactics/` 与 `release/RocoTactics-win64-v1.1.1.zip`。
 
 ## 致谢与参考
 

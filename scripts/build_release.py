@@ -16,7 +16,7 @@ from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_VERSION = "1.1.0"
+DEFAULT_VERSION = "1.1.1"
 
 BAT_ADMIN_CAPTURE = """@echo off
 chcp 65001 >nul

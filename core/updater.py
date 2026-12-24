@@ -469,7 +469,7 @@ def _apply_tables_to_lite_db(
             res["buffs"] = len(rows)
 
         db.execute("DROP TABLE IF EXISTS pvp_usage")
-        db.execute("DELETE FROM meta WHERE key='usage_updated_at'")
+        db.execute("DELETE FROM meta WHERE key IN ('usage_updated_at', 'paks_source')")
         if any(res.values()):
             db.execute("INSERT OR REPLACE INTO meta VALUES('data_updated_at', ?)", (_now(),))
             if extra_meta:
@@ -963,7 +963,6 @@ def import_paks(
         on_status=on_status,
         extra_meta={
             "paks_updated_at": _now(),
-            "paks_source": unpack_info["paks_path"],
             "paks_mounted_count": str(unpack_info["mounted_vfs"]),
         },
     )

@@ -115,7 +115,9 @@ class BattleTracker:
         if side == "enemy":
             self._init_ranges(ps, observed_hp=observed_hp)
         if ps.pet and ps.max_hp:
-            ps.hp_hint = st.hp_nature_hint(ps.pet.race["hp"], ps.max_hp, level=ps.level)
+            hint = st.hp_nature_hint(ps.pet.race["hp"], ps.max_hp, level=ps.level)
+            if hint != "未知":
+                ps.hp_hint = hint
         return ps
 
     def _init_ranges(self, ps: PetState, *, observed_hp: bool = True) -> None:
@@ -150,7 +152,9 @@ class BattleTracker:
                 else:
                     ps.known[k] = max(1, int(round((v - 50) * st_ratio + 50)))
         if ps.pet and ps.max_hp:
-            ps.hp_hint = st.hp_nature_hint(ps.pet.race["hp"], ps.max_hp, level=ps.level)
+            hint = st.hp_nature_hint(ps.pet.race["hp"], ps.max_hp, level=ps.level)
+            if hint != "未知":
+                ps.hp_hint = hint
 
     def clear_buffs(self, side: str | None = None) -> None:
         with self.lock:
