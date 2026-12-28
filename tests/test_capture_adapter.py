@@ -428,6 +428,20 @@ def test_new_pvp_protocol_fields_temp_level_max_energy_actual_cost_and_clone():
     assert tr.team["my"][0].energy == 8  # 12 - actual_cost_energy(4)
     assert tr.team["enemy"][0].level == 70 and tr.team["enemy"][0].max_energy == 20
 
+    # BattleSkillCast.is_disable=True 不应计入对手已暴露技能槽或 casts
+    perf_dis = {
+        "perform_cmd": {
+            "round": 2, "seq_num": 1,
+            "perform_info": [
+                {"type": {"value": 1}, "group_id": 2, "exec_index": 1,
+                 "skill_cast": {"caster_id": 401, "skill_id": 7040370, "type": {"value": 1}, "is_disable": True}},
+            ],
+        }
+    }
+    for e in c.convert("pvp_perform", {}, decoded=perf_dis, opcode=0x13FC):
+        tr.on_event(e)
+    assert tr.team["enemy"][0].skills == []
+
 
 def test_rkpp_import_and_ifaces():
     svc = CaptureService(lambda e: None)

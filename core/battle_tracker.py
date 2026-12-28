@@ -235,6 +235,9 @@ class BattleTracker:
         with self.lock:
             if 0 <= idx < len(self.team[side]):
                 old_idx = rest_idx if (rest_idx is not None and 0 <= rest_idx < len(self.team[side])) else self.active[side]
+                if old_idx is not None and old_idx != idx:
+                    self.defending.discard(side)
+                    self.defend_stance.pop(side, None)
                 self._handle_pet_switch_buffs(
                     side, old_idx, idx, incoming_has_server_buffs=incoming_has_server_buffs
                 )
@@ -409,7 +412,9 @@ class BattleTracker:
             if ev.get("max_hp"):
                 ps.max_hp = int(ev["max_hp"])
                 if ps.pet:
-                    ps.hp_hint = st.hp_nature_hint(ps.pet.race["hp"], ps.max_hp, level=ps.level)
+                    hint = st.hp_nature_hint(ps.pet.race["hp"], ps.max_hp, level=ps.level)
+                    if hint != "未知":
+                        ps.hp_hint = hint
                     if side == "enemy" and ps.estimator is not None:
                         if ps.estimator.observe_max_hp(ps.max_hp):
                             ps.ranges = ps.estimator.ranges()
@@ -723,6 +728,8 @@ class BattleTracker:
             ps.alive = False
             ps.cur_hp = 0
             ps.shield = 0
+            self.defending.discard(side)
+            self.defend_stance.pop(side, None)
             self._note(f"{ps.name} 倒下")
 
     def _on_battle_finish(self, ev: dict) -> None:
@@ -919,6 +926,30 @@ class BattleTracker:
         f = dmg.percent_factor(pct)
         return int(lo * f + flat), int(hi * f + flat)
 
+    @staticmethod
+    def _effective_priority(sk) -> int:
+        """返回技能实际先手档位：描述含“迅捷”的常规技能（表内 priority=5）实际为先手+1（视作 6）。"""
+        if sk is None:
+            return 0
+        if sk.priority == 5 and "迅捷" in (sk.desc or ""):
+            return 6
+        return sk.priority
+
+    def _has_uncertain_speed_or_priority(self, ps: PetState) -> bool:
+        """检查精灵是否带有迅捷/动态加速特性，或未建模的先手/速度类 Buff。"""
+        if ps.pet and ps.pet.trait_id in trt.UNCERTAIN_SPEED_TRAITS:
+            return True
+        for bid in ps.buffs:
+            b = self.db.buffs.get(int(bid))
+            if not b:
+                continue
+            desc = b.get("desc") or ""
+            if "先手" in desc or "迅捷" in desc:
+                return True
+            if not b.get("mods") and "速度" in desc:
+                return True
+        return False
+
     def _infer_speed(self) -> None:
         if len(self.casts) < 2 or getattr(self, "_speed_done_round", None) == self.round:
             return
@@ -926,46 +957,49 @@ class BattleTracker:
         if s1 == s2:
             return
         sk1, sk2 = self.db.get_skill(k1), self.db.get_skill(k2)
-        if not sk1 or not sk2 or sk1.priority < 4 or sk2.priority < 4 or sk1.priority != sk2.priority:
+        p1, p2 = self._effective_priority(sk1), self._effective_priority(sk2)
+        if not sk1 or not sk2 or p1 < 4 or p2 < 4 or p1 != p2:
             return
         me, en = self.active_pet("my"), self.active_pet("enemy")
         if not me or not en or "speed" in en.known:
             return
+        if self._has_uncertain_speed_or_priority(me) or self._has_uncertain_speed_or_priority(en):
+            return
         my_lo, my_hi = self._effective_speed(me)
-        my_spd = my_lo
         f = dmg.percent_factor(self._buff_pct(en, "speedPercent"))
         flat = self._buff_pct(en, "speedFlat")
         if en.estimator is not None:
             cands = en.estimator.possible_values("speed")
             if s1 == "enemy":
-                ok_spds = {v for v in cands if int(v * f + flat) >= my_spd}
-                note_txt = f"先手于我方 → 速度≥{my_spd}"
+                ok_spds = {v for v in cands if int(v * f + flat) >= my_lo}
+                note_txt = f"先手于我方 → 速度≥{my_lo}"
             else:
-                ok_spds = {v for v in cands if int(v * f + flat) <= my_spd}
-                note_txt = f"后手于我方 → 速度≤{my_spd}"
+                ok_spds = {v for v in cands if int(v * f + flat) <= my_hi}
+                note_txt = f"后手于我方 → 速度≤{my_hi}"
             if ok_spds and en.estimator.observe_stat_values("speed", ok_spds):
                 en.ranges = en.estimator.ranges()
                 en.notes.append(note_txt)
         else:
             lo, hi = en.ranges.get("speed", [0, 99999])
-            if s1 == "enemy":  # 敌方先出手 → 敌速 ≥ 我速（同速随机，保守取等号）
-                lo = max(lo, math.ceil((my_spd - flat) / f))
-                en.notes.append(f"先手于我方 → 速度≥{my_spd}")
+            if s1 == "enemy":  # 敌方先出手 → 敌速 ≥ 我速下限（同速随机，保守取等号）
+                lo = max(lo, math.ceil((my_lo - flat) / f))
+                en.notes.append(f"先手于我方 → 速度≥{my_lo}")
             else:
-                hi = min(hi, math.floor((my_spd - flat) / f))
-                en.notes.append(f"后手于我方 → 速度≤{my_spd}")
+                hi = min(hi, math.floor((my_hi - flat) / f))
+                en.notes.append(f"后手于我方 → 速度≤{my_hi}")
             if lo <= hi:
                 en.ranges["speed"] = [lo, hi]
         self._speed_done_round = self.round
 
     # ------------------------------------------------------------ 快照
     def _preview_acted_first(self, att: PetState, tgt: PetState, sk=None) -> bool | None:
-        if sk is not None and sk.priority < 5 and sk.priority >= 4:
+        prio = self._effective_priority(sk)
+        if sk is not None and 4 <= prio < 5:
             return False  # 后手-1（如后发制人）
         a_lo, a_hi = self._effective_speed(att)
         t_lo, t_hi = self._effective_speed(tgt)
-        if sk is not None and sk.priority > 5:
-            # 先手+1（如先发制人）：即使速度慢也有先手可能，保守按待定显示双分支
+        if sk is not None and prio > 5:
+            # 先手+1（含迅捷）：即使速度慢也有先手可能，保守按待定显示双分支
             return True if a_lo > t_hi else None
         if a_lo > t_hi:
             return True

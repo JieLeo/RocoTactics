@@ -360,7 +360,7 @@ class EventConverter:
                 side, slot = self._resolve_unit(uid)
                 sid = _norm_skill_id(sc.get("skill_id"))
                 perform_type = _iv(sc.get("type"))  # 1=SPT_ACTIVE, 2=SPT_PASSIVE, 3=SPT_COUNTER
-                is_interupt = bool(sc.get("is_interupt"))
+                is_interupt = bool(sc.get("is_interupt") or sc.get("is_disable"))
                 actual_cost = _iv(sc.get("actual_cost_energy"))
                 energy_after = None
                 for ps in pet_syncs:

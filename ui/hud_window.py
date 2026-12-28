@@ -63,7 +63,11 @@ class PetPicker(QDialog):
 
     def _search(self, text):
         self.lst.clear()
-        pets = self.db.search_pets(text, 60) if text.strip() else list(self.db.pets.values())[:60]
+        pets = (
+            self.db.search_pets(text, 60)
+            if text.strip()
+            else [p for p in self.db.pets.values() if "已废弃" not in p.name][:60]
+        )
         for p in pets:
             self.lst.addItem(f"{p.name}  [{'/'.join(p.types)}]  #{p.id}")
             self.lst.item(self.lst.count() - 1).setData(Qt.UserRole, p.id)
@@ -435,7 +439,7 @@ class HudWindow(QWidget):
         self.iface_menu = m.addMenu("选择网卡抓包")
         self.iface_menu.aboutToShow.connect(self._fill_ifaces)
         m.addAction("加载 pcap 回放…", self.load_pcap)
-        m.addAction("停止抓包", self.capture.stop)
+        m.addAction("停止抓包", self.stop_capture)
         m.addSeparator()
         m.addAction("演示：自动播放", self.demo_auto)
         m.addAction("演示：下一步", self.demo_step)
@@ -641,6 +645,10 @@ class HudWindow(QWidget):
 
     def start_live(self, iface=None):
         self.capture.start_live(iface)
+
+    def stop_capture(self):
+        self.capture.stop()
+        self.set_status("已停止抓包")
 
     def _fill_ifaces(self):
         self.iface_menu.clear()

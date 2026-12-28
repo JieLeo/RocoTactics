@@ -51,6 +51,10 @@ def test_hud_demo_flow(app, tmp_path):
     # 手动性格
     tr.set_nature("enemy", tr.active["enemy"], "timid")
     w.refresh()
+    # 停止抓包应同步更新状态栏
+    w.set_status("监听中 (1 个网卡, 端口 8195)")
+    w.stop_capture()
+    assert "停止" in w.status_lb.text()
     # 重置
     w.reset_battle()
     assert "等待对局" in w.en_head.text()

@@ -282,8 +282,8 @@ def derive_buff_mods(
             (entry.get("params") or []) if isinstance(entry, dict) else []
             for entry in bp
         ]
-        # 1) 3 参数属性增减 Buff: [attr_id], [mode(0=默认/固定, 1=百分比)], [value(万分比或定值)]
-        if len(vals) == 3 and all(len(v) >= 1 for v in vals):
+        # 1) order=1 的 3 参数属性增减 Buff: [attr_id], [mode(0=默认/固定, 1=百分比)], [value(万分比或定值)]
+        if order in (None, 1) and len(vals) == 3 and all(len(v) >= 1 for v in vals):
             a0, a1, a2 = vals[0][0], vals[1][0], vals[2][0]
             if a0 in _BUFFBASE_ATTR_PCT and isinstance(a2, (int, float)):
                 key, sign = _BUFFBASE_ATTR_PCT[a0]
@@ -336,8 +336,8 @@ def derive_buff_mods(
         # 4) order=167 局内临时等级增减（如 成长的圣龙、等级提升）
         elif order == 167 and len(vals) == 1 and len(vals[0]) == 1 and isinstance(vals[0][0], (int, float)) and vals[0][0] != 0:
             acc["tempLevelDelta"] = acc.get("tempLevelDelta", 0.0) + float(vals[0][0])
-        # 5) 12 参数技能威力 Buff: vals[4]=[1(百分比)/2(固定威力)], vals[5]=[数值]
-        elif len(vals) >= 6 and len(vals[4]) >= 1 and len(vals[5]) >= 1:
+        # 5) order=23 的 12 参数技能威力 Buff: vals[4]=[1(百分比)/2(固定威力)], vals[5]=[数值]
+        elif order in (None, 23) and len(vals) >= 6 and len(vals[4]) >= 1 and len(vals[5]) >= 1:
             mode, amount = vals[4][0], vals[5][0]
             # 仅对无特定元素限制的通用威力加生效（vals[0]==[0]）
             if vals[0] == [0] and isinstance(amount, (int, float)) and amount != 0:

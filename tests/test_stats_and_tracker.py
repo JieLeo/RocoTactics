@@ -294,3 +294,36 @@ def test_arbitrary_level_temp_level_buffs_weather_and_deprecated_filter():
     me.buffs[23000120] = 1  # 剪影 +20 威力
     pv_shadow = tr._skill_preview(me, en, 7040370)
     assert pv_shadow["min"] > pv_fire_base["min"]
+
+
+def test_swift_speed_guard_and_defense_stance_clear_on_switch():
+    tr = BattleTracker(db)
+    my_pet = db.find_pet("火神")
+    en_pet = db.find_pet("喵喵")
+    en_pet2 = db.find_pet("岚鸟")
+    tr.on_event({
+        "kind": "battle_enter", "round": 1,
+        "my": [{"pet_id": my_pet.id, "name": my_pet.name, "level": 60, "max_hp": 420, "current_hp": 420,
+                "stats": [420, 250, 200, 180, 180, 260], "skills": [7040370]}],
+        "enemy": [
+            {"pet_id": en_pet.id, "name": en_pet.name, "level": 60, "max_hp": 350, "current_hp": 350},
+            {"pet_id": en_pet2.id, "name": en_pet2.name, "level": 60, "max_hp": 374, "current_hp": 374},
+        ],
+    })
+    # 1) 敌方用迅捷技能 翼击 (7150080, 表内 prio=5 但含“迅捷”) 先于我方高速出手 -> 不应误收窄敌方速度
+    spd_before = list(tr.team["enemy"][0].ranges["speed"])
+    tr.on_event({"kind": "skill_cast", "side": "enemy", "slot": 0, "skill_id": 7150080})
+    tr.on_event({"kind": "skill_cast", "side": "my", "slot": 0, "skill_id": 7040370})
+    assert tr.team["enemy"][0].ranges["speed"] == spd_before
+
+    # 2) 防御姿态在同回合切宠或倒下时必须立即清除，避免新上场宠错误继承防御减伤
+    tr.on_event({"kind": "round_start", "round": 2})
+    tr.on_event({"kind": "skill_cast", "side": "enemy", "slot": 0, "skill_id": 7020780})  # 防御
+    assert "enemy" in tr.defend_stance
+    tr.on_event({"kind": "switch", "side": "enemy", "slot": 1})
+    assert "enemy" not in tr.defend_stance and "enemy" not in tr.defending
+
+    tr.on_event({"kind": "skill_cast", "side": "enemy", "slot": 1, "skill_id": 7020780})
+    assert "enemy" in tr.defend_stance
+    tr.on_event({"kind": "defeat", "side": "enemy", "slot": 1, "dead_type": 0})
+    assert "enemy" not in tr.defend_stance and "enemy" not in tr.defending

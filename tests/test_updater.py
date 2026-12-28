@@ -150,6 +150,21 @@ def test_derive_buff_mods():
     # 已有人工校对值优先保留
     kept = updater.derive_buff_mods({"buff_base_ids": [101]}, bb, existing_mods={"comboDelta": 1})
     assert kept == {"comboDelta": 1}
+    # 非 order=1 / order=23 的无关 buffbase 不得误解析为威力/速度（防止 21500040 order=150 类误解析）
+    bb_non_power = {
+        "2150004": {
+            "id": 2150004, "buffbase_order": 150,
+            "buffbase_param": [{"params": [0]}, {"params": [1]}, {"params": [0]}, {"params": [0]}, {"params": [1]}, {"params": [1004053]}],
+        },
+        "2800051": {
+            "id": 2800051, "buffbase_order": 113,
+            "buffbase_param": [{"params": [6]}, {"params": [28810042]}, {"params": [0]}],
+        },
+    }
+    assert updater.derive_buff_mods({"buff_base_ids": [2150004, 2800051]}, bb_non_power) == {}
+    # 确认线上库中 21500040 / 20930080 已清零
+    real_db = RocoDatabase()
+    assert real_db.buff_mods(21500040) == {} and real_db.buff_mods(20930080) == {}
 
 
 def test_build_proto_schema_from_embedded_all_pb():
