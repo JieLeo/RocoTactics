@@ -146,6 +146,7 @@ class EventConverter:
         self.my_gids: set[int] = set()
         self.my_uin: int | None = None
         self.enemy_uin: int | None = None
+        self._my_has_enemy_flag: bool = False
         self.unit_map: dict[int, tuple[str, int]] = {}  # battle_unit_id -> (side, slot_idx)
         self.team_counts: dict[str, int] = {"my": 0, "enemy": 0}
         self._battle_key: tuple | None = None
@@ -156,35 +157,88 @@ class EventConverter:
         self._seen.clear()
         self.unit_map.clear()
         self.team_counts = {"my": 0, "enemy": 0}
+        self.enemy_uin = None
+        self._my_has_enemy_flag = False
         self._battle_key = None
         self._last_round_key = None
 
-    def _side_from_pet_info(self, pinfo: dict | None, uid: int | None, role_uin: int | None = None) -> str | None:
-        if isinstance(pinfo, dict):
-            inside = pinfo.get("battle_inside_pet_info") if isinstance(pinfo.get("battle_inside_pet_info"), dict) else {}
-            if inside.get("is_player_enemy") is True:
+    def _lookup_unit(self, uid: Any) -> tuple[str | None, int | None]:
+        """仅按已登记的 unit_map 精确查询 (side, slot)，不做任何 ID 段猜测。"""
+        u = _iv(uid)
+        if u is None:
+            return None, None
+        return self.unit_map.get(u, (None, None))
+
+    def _side_from_uin(self, uin: int | None) -> str | None:
+        if not uin:
+            return None
+        if self.my_uin is not None and uin == self.my_uin:
+            return "my"
+        if self.enemy_uin is not None and uin == self.enemy_uin:
+            return "enemy"
+        if self.my_uin is not None and uin != self.my_uin:
+            # 已知我方 UIN 且收到另一名玩家的非零 UIN → 必然是对手
+            if self.enemy_uin is None:
+                self.enemy_uin = uin
+            return "enemy"
+        return None
+
+    @staticmethod
+    def _pet_has_full_stats(pinfo: dict | None) -> bool:
+        if not isinstance(pinfo, dict):
+            return False
+        inside = pinfo.get("battle_inside_pet_info") if isinstance(pinfo.get("battle_inside_pet_info"), dict) else {}
+        battr = [_iv(x) or 0 for x in _as_list(inside.get("battle_attr"))]
+        return len(battr) >= 7 and all(v > 0 for v in battr[1:7])
+
+    def _side_from_pet_info(self, pinfo: dict | None, uid: int | None, role_uin: int | None = None,
+                            side_hint: str | None = None) -> str | None:
+        # 1) 精确命中已登记 unit_map 最权威
+        known_side, _ = self._lookup_unit(uid)
+        if known_side is not None:
+            return known_side
+        # 2) 归属 UIN（免疫红蓝方/B侧反转，优先级高于 is_player_enemy 与 ID 段猜测）
+        inside = (pinfo.get("battle_inside_pet_info") if isinstance(pinfo, dict)
+                  and isinstance(pinfo.get("battle_inside_pet_info"), dict) else {})
+        s = self._side_from_uin(_iv(inside.get("owner_uin")))
+        if s is not None:
+            return s
+        s = self._side_from_uin(role_uin)
+        if s is not None:
+            return s
+        # 3) 上下文提示（例如 change_pet 中被换下的 rest_pet_id 所在阵营）
+        if side_hint in ("my", "enemy"):
+            return side_hint
+        # 4) is_player_enemy 标记（仅当进场未观察到我方也带该标记时信任）
+        if inside.get("is_player_enemy") is True and not self._my_has_enemy_flag:
+            return "enemy"
+        # 5) PvP 局内新出现且未在进场登记的单位：我方 6 宠已在进场完整登记，无六维或我方已满编时必为对手后排
+        if self.unit_map:
+            if isinstance(pinfo, dict) and not self._pet_has_full_stats(pinfo):
                 return "enemy"
-            owner = _iv(inside.get("owner_uin"))
-            if owner is not None:
-                if self.my_uin is not None and owner == self.my_uin:
-                    return "my"
-                if self.enemy_uin is not None and owner == self.enemy_uin:
-                    return "enemy"
-        if role_uin is not None:
-            if self.my_uin is not None and role_uin == self.my_uin:
-                return "my"
-            if self.enemy_uin is not None and role_uin == self.enemy_uin:
+            if self.team_counts["my"] >= 6:
                 return "enemy"
-        side, _ = self._resolve_unit(uid)
+            u = _iv(uid)
+            if u is not None:
+                my_buckets = {k // 100 for k, (sd, _) in self.unit_map.items() if sd == "my"}
+                en_buckets = {k // 100 for k, (sd, _) in self.unit_map.items() if sd == "enemy"}
+                if my_buckets and en_buckets and my_buckets.isdisjoint(en_buckets):
+                    if u // 100 in my_buckets:
+                        return "my"
+                    if u // 100 in en_buckets:
+                        return "enemy"
+            return None
+        # 6) 仅在完全未见过进场包（unit_map 为空）的遗留/残缺抓包场景才启用旧 ID 段兜底
+        side, _ = self._resolve_unit(uid, allow_fallback=True)
         return side
 
     def _ensure_pet_state(self, bp: dict, side_hint: str | None = None, uid_hint: int | None = None,
                           role_uin: int | None = None, active: bool = False) -> dict | None:
         inside = bp.get("battle_inside_pet_info") if isinstance(bp.get("battle_inside_pet_info"), dict) else {}
         uid = _iv(inside.get("pet_id")) or uid_hint
-        side, slot = self._resolve_unit(uid)
+        side, slot = self._lookup_unit(uid)
         if side is None:
-            side = side_hint or self._side_from_pet_info(bp, uid, role_uin)
+            side = self._side_from_pet_info(bp, uid, role_uin, side_hint=side_hint)
         if side is None:
             return None
         if slot is None:
@@ -195,15 +249,17 @@ class EventConverter:
             self.unit_map[uid] = (side, slot)
         return {"kind": "pet_state", "side": side, "active": active or parsed.get("is_active", False), **parsed}
 
-    def _resolve_unit(self, uid: Any) -> tuple[str | None, int | None]:
+    def _resolve_unit(self, uid: Any, *, allow_fallback: bool = True) -> tuple[str | None, int | None]:
         u = _iv(uid)
         if u is None:
             return None, None
         if u in self.unit_map:
             return self.unit_map[u]
+        # 若已通过进场包建立 unit_map，绝不用写死的 1..99->my 猜测（PvP 中敌方 2~6 号宠的 unit_id 同样可能在 1..99！）
+        if not allow_fallback or self.unit_map:
+            return None, None
         if u in FALLBACK_SIDE:
             return FALLBACK_SIDE[u], None
-        # 兜底：部分对局我方 unit_id 在 1..99，敌方在 401..499
         if 1 <= u <= 99:
             return "my", None
         if 401 <= u <= 499:
@@ -221,8 +277,11 @@ class EventConverter:
         base_level = _iv(common.get("level")) or 60
         temp_level = _iv(inside.get("temp_level")) or 0
         level = temp_level if temp_level > 0 else base_level
-        pos = _iv(inside.get("pos")) or 0
+        raw_pos = _iv(inside.get("pos"))
+        pos = raw_pos or 0
         is_entered = bool(inside.get("is_entered")) or pos > 0
+        # pos > 0 才代表当前在场；仅当包内未携带 pos 字段时才退回 is_entered（避免离场休整宠因 is_entered=True 误切前台）
+        is_active = (pos > 0) if raw_pos is not None else bool(inside.get("is_entered"))
 
         # battle_attr[1..6] = hp, patk, matk, pdef, mdef, spd; battle_attr[25] = current_hp
         battr = [_iv(x) or 0 for x in _as_list(inside.get("battle_attr"))]
@@ -295,7 +354,7 @@ class EventConverter:
             "buffs": buffs,
             "area_buff_ids": area_buff_ids,
             "extra_types": extra_types,
-            "is_active": is_entered,
+            "is_active": is_active,
         }
 
     def _from_enter_decoded(self, decoded: dict) -> list[dict]:
@@ -313,7 +372,7 @@ class EventConverter:
         if not p_roles and not e_roles:
             return []
 
-        # 确认 player_team 是否确实是我方（观战或特殊对局可能反转）
+        # 确认 player_team 是否确实是我方（观战或 B 侧对局可能反转）
         battler_uin = _iv(init.get("battler_uin")) or self.my_uin
         swap = False
         if battler_uin and p_roles and e_roles:
@@ -321,13 +380,31 @@ class EventConverter:
             e_uins = {_iv((r.get("base") or {}).get("role_uin")) for r in e_roles if isinstance(r, dict)}
             if battler_uin in e_uins and battler_uin not in p_uins:
                 swap = True
+        elif not battler_uin and p_roles and e_roles:
+            # 未抓到登录包且无 battler_uin 时，优先按己方完整六维/技能池特征识别我方，再看 is_player_enemy
+            p_all = [p for r in p_roles if isinstance(r, dict) for p in _as_list(r.get("pets")) if isinstance(p, dict)]
+            e_all = [p for r in e_roles if isinstance(r, dict) for p in _as_list(r.get("pets")) if isinstance(p, dict)]
+            p_full = any(self._pet_has_full_stats(p) for p in p_all)
+            e_full = any(self._pet_has_full_stats(p) for p in e_all)
+            if e_full and not p_full:
+                swap = True
+            elif not e_full and not p_full:
+                p_enemy_flag = any(((p.get("battle_inside_pet_info") or {}).get("is_player_enemy") is True) for p in p_all)
+                e_enemy_flag = any(((p.get("battle_inside_pet_info") or {}).get("is_player_enemy") is True) for p in e_all)
+                if p_enemy_flag and not e_enemy_flag:
+                    swap = True
         if swap:
             p_roles, e_roles = e_roles, p_roles
 
         if p_roles and isinstance(p_roles[0], dict):
             self.my_uin = _iv((p_roles[0].get("base") or {}).get("role_uin")) or self.my_uin
         if e_roles and isinstance(e_roles[0], dict):
-            self.enemy_uin = _iv((e_roles[0].get("base") or {}).get("role_uin"))
+            self.enemy_uin = _iv((e_roles[0].get("base") or {}).get("role_uin")) or self.enemy_uin
+        self._my_has_enemy_flag = any(
+            ((p.get("battle_inside_pet_info") or {}).get("is_player_enemy") is True)
+            for r in p_roles if isinstance(r, dict)
+            for p in _as_list(r.get("pets")) if isinstance(p, dict)
+        )
 
         my_pets, en_pets = [], []
         for role in p_roles:
@@ -534,6 +611,15 @@ class EventConverter:
                     if ev:
                         ev["refresh_skills"] = True
                         evs.append(ev)
+                battler = du.get("battler") if isinstance(du.get("battler"), dict) else None
+                if battler:
+                    b_uin = role_uin or _iv((battler.get("base") or {}).get("role_uin"))
+                    for bpet in _as_list(battler.get("pets")):
+                        if isinstance(bpet, dict):
+                            ev = self._ensure_pet_state(bpet, role_uin=b_uin, active=False)
+                            if ev:
+                                ev["refresh_skills"] = True
+                                evs.append(ev)
                 psk = du.get("pet_skill") if isinstance(du.get("pet_skill"), dict) else None
                 if psk:
                     uid = _iv(psk.get("pet_id"))
@@ -564,20 +650,19 @@ class EventConverter:
                 new_uid = _iv(cp.get("battle_pet_id"))
                 old_uid = _iv(cp.get("rest_pet_id"))
                 role_uin = _iv(cp.get("player_id"))
-                side, slot = self._resolve_unit(new_uid)
-                old_side, old_slot = self._resolve_unit(old_uid)
-                if side is None and old_side is not None:
-                    side = old_side
+                side, slot = self._lookup_unit(new_uid)
+                old_side, old_slot = self._lookup_unit(old_uid)
+                side_hint = side or old_side or self._side_from_uin(role_uin)
                 bp = cp.get("battle_pet_info") if isinstance(cp.get("battle_pet_info"), dict) else None
                 if bp:
-                    ev = self._ensure_pet_state(bp, side_hint=side, uid_hint=new_uid, role_uin=role_uin, active=True)
+                    ev = self._ensure_pet_state(bp, side_hint=side_hint, uid_hint=new_uid, role_uin=role_uin, active=True)
                     if ev:
-                        if old_slot is not None:
+                        if old_slot is not None and old_side == ev["side"]:
                             ev["rest_slot"] = old_slot
                         evs.append(ev)
-                elif side and slot is not None:
-                    sw = {"kind": "switch", "side": side, "slot": slot}
-                    if old_slot is not None:
+                elif side_hint and slot is not None:
+                    sw = {"kind": "switch", "side": side_hint, "slot": slot}
+                    if old_slot is not None and old_side == side_hint:
                         sw["rest_slot"] = old_slot
                     evs.append(sw)
 
@@ -585,17 +670,18 @@ class EventConverter:
             elif ptype == 37 and isinstance(info.get("supply_pet"), dict):
                 sp = info["supply_pet"]
                 role_uin = _iv(sp.get("player_id"))
+                side_hint = self._side_from_uin(role_uin)
                 for item in _as_list(sp.get("pet_infos")):
                     if not isinstance(item, dict):
                         continue
                     uid = _iv(item.get("pet_id"))
                     bp = item.get("pet_info") if isinstance(item.get("pet_info"), dict) else None
                     if bp:
-                        ev = self._ensure_pet_state(bp, uid_hint=uid, role_uin=role_uin, active=True)
+                        ev = self._ensure_pet_state(bp, side_hint=side_hint, uid_hint=uid, role_uin=role_uin, active=True)
                         if ev:
                             evs.append(ev)
                     else:
-                        side, slot = self._resolve_unit(uid)
+                        side, slot = self._lookup_unit(uid)
                         if side and slot is not None:
                             evs.append({"kind": "switch", "side": side, "slot": slot})
 
@@ -784,8 +870,14 @@ class _Listener:
         evs = self.service.converter.convert(kind, obj, decoded=decoded, opcode=opcode)
         if evs or opcode in (0x1316, 0x131A, 0x1324, 0x13FC, 0x13F3, 0x13F4, 0x132C, 0x132D):
             op_hex = f"0x{int(opcode):04X}" if isinstance(opcode, int) else str(opcode)
+            brief = []
+            for e in evs[:6]:
+                if e["kind"] in ("pet_state", "switch"):
+                    brief.append(f"{e['kind']}:{e.get('side')}[{e.get('slot')}]/{e.get('unit_id') or e.get('pet_id')}{'*' if e.get('active') else ''}")
+                else:
+                    brief.append(e["kind"])
             self.service.logger.log(
-                f"[battle] op={op_hex} kind={kind} decoded={isinstance(decoded, dict)} evs={len(evs)} kinds={[e['kind'] for e in evs[:6]]}")
+                f"[battle] op={op_hex} kind={kind} decoded={isinstance(decoded, dict)} evs={len(evs)} {brief}")
         for ev in evs:
             self.service._emit(ev)
 

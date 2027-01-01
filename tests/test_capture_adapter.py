@@ -524,6 +524,166 @@ def test_wish_skill_extra_slot_protection_and_dimo_slot1_replace():
     assert tr.team["my"][0].skills == [7700005, 7060240, 7060250, 7060260]
 
 
+def test_pvp_enemy_switch_and_supply_with_low_unit_ids_never_hijacks_my_side():
+    """复现实测问题：PvP 中敌方未暴露后排 unit_id 落在 1..99 时，换宠/补宠必须更新上方敌方，绝不能覆盖下方我方。"""
+    from core.battle_tracker import BattleTracker
+    from core.database import RocoDatabase
+
+    db = RocoDatabase()
+    tr = BattleTracker(db)
+    c = EventConverter()
+    c.my_uin = 10001
+
+    # 场景 1：我方 unit_id=1..2，敌方首发 unit_id=7，敌方隐藏 2/3 号宠 unit_id=8, 9（均在 1..99！）
+    enter = {
+        "round": 1,
+        "init_info": {
+            "battle_id": 99100, "battler_uin": 10001,
+            "player_team": [
+                {"base": {"role_uin": 10001}, "pets": [
+                    {"battle_inside_pet_info": {
+                        "pet_id": 1, "base_conf_id": 3006, "pos": 1, "is_entered": True, "owner_uin": 10001,
+                        "battle_attr": [0, 350, 260, 220, 200, 190, 240] + [0] * 18 + [350],
+                        "skill_round_data": [{"skill_id": 7040370, "pos": 1}],
+                    }, "battle_common_pet_info": {"level": 60, "energy": 10}},
+                    {"battle_inside_pet_info": {
+                        "pet_id": 2, "base_conf_id": 3004, "pos": 0, "is_entered": False, "owner_uin": 10001,
+                        "battle_attr": [0, 340, 210, 250, 200, 210, 250] + [0] * 18 + [340],
+                        "skill_round_data": [{"skill_id": 7060170, "pos": 1}],
+                    }, "battle_common_pet_info": {"level": 60, "energy": 10}},
+                ]},
+            ],
+            "enemy_team": [
+                {"base": {"role_uin": 20002}, "pets": [
+                    {"battle_inside_pet_info": {
+                        "pet_id": 7, "base_conf_id": 3037, "pos": 1, "is_entered": True,
+                        "is_player_enemy": True, "owner_uin": 20002,
+                        "battle_attr": [0, 320] + [0] * 23 + [320],
+                    }, "battle_common_pet_info": {"level": 60, "energy": 10}},
+                ]},
+            ],
+        },
+    }
+    for e in c.convert("battle_enter", {}, decoded=enter, opcode=0x1316):
+        tr.on_event(e)
+    assert tr.active_pet("my").pet_id == 3006
+    assert tr.active_pet("enemy").pet_id == 3037
+
+    # 敌方换宠：unit_id=8 (燃薪虫 3437) 换下 unit_id=7（即使不带 owner_uin，也应由 rest_pet_id / player_id / is_player_enemy 归属敌方）
+    perf_sw = {
+        "perform_cmd": {
+            "round": 1, "seq_num": 1,
+            "perform_info": [
+                {"type": {"value": 13}, "group_id": 1, "exec_index": 1,
+                 "change_pet": {
+                     "player_id": 20002, "rest_pet_id": 7, "battle_pet_id": 8,
+                     "battle_pet_info": {
+                         "battle_inside_pet_info": {
+                             "pet_id": 8, "base_conf_id": 3437, "pos": 1, "is_entered": True,
+                             "is_player_enemy": True,
+                             "battle_attr": [0, 360] + [0] * 23 + [360],
+                         },
+                         "battle_common_pet_info": {"level": 60, "energy": 10},
+                     },
+                 }},
+            ],
+        }
+    }
+    for e in c.convert("pvp_perform", {}, decoded=perf_sw, opcode=0x13FC):
+        tr.on_event(e)
+    assert tr.active_pet("enemy").pet_id == 3437
+    assert tr.active_pet("my").pet_id == 3006
+    assert len(tr.team["my"]) == 2 and len(tr.team["enemy"]) == 2
+
+    # 敌方阵亡后补宠：unit_id=9 (岚鸟以外新宠 3011) 且 sync_data.pet_info 带回已休整的 7 号宠 (is_entered=True, pos=0)
+    perf_sup = {
+        "perform_cmd": {
+            "round": 2, "seq_num": 2,
+            "perform_info": [
+                {"type": {"value": 37}, "group_id": 2, "exec_index": 1,
+                 "supply_pet": {
+                     "player_id": 20002,
+                     "pet_infos": [{
+                         "pet_id": 9,
+                         "pet_info": {
+                             "battle_inside_pet_info": {
+                                 "pet_id": 9, "base_conf_id": 3011, "pos": 1, "is_entered": True,
+                                 "battle_attr": [0, 310] + [0] * 23 + [310],
+                             },
+                             "battle_common_pet_info": {"level": 60, "energy": 10},
+                         },
+                     }],
+                 },
+                 "sync_data": {"pet_info": [
+                     {"battle_inside_pet_info": {
+                         "pet_id": 7, "base_conf_id": 3037, "pos": 0, "is_entered": True,
+                         "battle_attr": [0, 320] + [0] * 23 + [200],
+                     }, "battle_common_pet_info": {"level": 60, "energy": 8}},
+                 ]}},
+            ],
+        }
+    }
+    for e in c.convert("pvp_perform", {}, decoded=perf_sup, opcode=0x13FC):
+        tr.on_event(e)
+    assert tr.active_pet("enemy").pet_id == 3011  # 休整的 7 号宠 pos=0 不得把前台抢回
+    assert tr.active_pet("my").pet_id == 3006
+    assert len(tr.team["my"]) == 2 and len(tr.team["enemy"]) == 3
+
+    # 场景 2：B 侧开局且未抓到登录包/无 battler_uin（player_team 是对手 unit_id=1，enemy_team 是我方 unit_id=401 带完整六维）
+    c2 = EventConverter()
+    tr2 = BattleTracker(db)
+    enter_b = {
+        "round": 1,
+        "init_info": {
+            "battle_id": 99101,
+            "player_team": [
+                {"base": {"role_uin": 20002}, "pets": [
+                    {"battle_inside_pet_info": {
+                        "pet_id": 1, "base_conf_id": 3037, "pos": 1, "is_entered": True,
+                        "battle_attr": [0, 320] + [0] * 23 + [320],
+                    }, "battle_common_pet_info": {"level": 60, "energy": 10}},
+                ]},
+            ],
+            "enemy_team": [
+                {"base": {"role_uin": 10001}, "pets": [
+                    {"battle_inside_pet_info": {
+                        "pet_id": 401, "base_conf_id": 3006, "pos": 1, "is_entered": True,
+                        "battle_attr": [0, 350, 260, 220, 200, 190, 240] + [0] * 18 + [350],
+                        "skill_round_data": [{"skill_id": 7040370, "pos": 1}],
+                    }, "battle_common_pet_info": {"level": 60, "energy": 10}},
+                ]},
+            ],
+        },
+    }
+    for e in c2.convert("battle_enter", {}, decoded=enter_b, opcode=0x1316):
+        tr2.on_event(e)
+    assert tr2.active_pet("my").pet_id == 3006
+    assert tr2.active_pet("enemy").pet_id == 3037
+    # 对手（在 player_team 侧）换上 unit_id=2，绝不能误归入我方
+    perf_b = {
+        "perform_cmd": {
+            "round": 1, "seq_num": 1,
+            "perform_info": [
+                {"type": {"value": 13}, "group_id": 1, "exec_index": 1,
+                 "change_pet": {
+                     "player_id": 20002, "rest_pet_id": 1, "battle_pet_id": 2,
+                     "battle_pet_info": {
+                         "battle_inside_pet_info": {
+                             "pet_id": 2, "base_conf_id": 3437, "pos": 1, "is_entered": True,
+                             "battle_attr": [0, 360] + [0] * 23 + [360],
+                         },
+                         "battle_common_pet_info": {"level": 60, "energy": 10},
+                     },
+                 }},
+            ],
+        }
+    }
+    for e in c2.convert("pvp_perform", {}, decoded=perf_b, opcode=0x13FC):
+        tr2.on_event(e)
+    assert tr2.active_pet("enemy").pet_id == 3437
+    assert tr2.active_pet("my").pet_id == 3006
+
+
 def test_rkpp_import_and_ifaces():
     svc = CaptureService(lambda e: None)
     ifaces = svc.list_interfaces()
