@@ -133,7 +133,17 @@ if (provider.Files.Count == 0)
     return Fail("挂载后没有任何文件：请检查 --paks 路径是否包含游戏 .pak 文件，以及 AES 密钥是否正确");
 
 Console.WriteLine($"MOUNTED {provider.MountedVfs.Count} {provider.Files.Count}");
-Console.WriteLine($"挂载 {provider.MountedVfs.Count} 个包，共 {provider.Files.Count} 个文件 ({sw.ElapsedMilliseconds}ms)");
+var unloaded = provider.UnloadedVfs.Where(r => r.HasDirectoryIndex).ToList();
+Console.WriteLine($"UNLOADED {unloaded.Count}");
+Console.WriteLine($"挂载 {provider.MountedVfs.Count} 个包（未挂载 {unloaded.Count} 个），共 {provider.Files.Count} 个文件 ({sw.ElapsedMilliseconds}ms)");
+if (unloaded.Count > 0)
+{
+    Console.Error.WriteLine($"[warn] 有 {unloaded.Count} 个 pak 包未能挂载（可能是游戏启用了新版加密算法或密钥变更）：");
+    foreach (var u in unloaded.Take(15))
+        Console.Error.WriteLine($"[warn]   未挂载: {Path.GetFileName(u.Path)}");
+    if (unloaded.Count > 15)
+        Console.Error.WriteLine($"[warn]   ... 共 {unloaded.Count} 个未挂载");
+}
 
 var activeFilters = filters.Count > 0
     ? filters.ToArray()

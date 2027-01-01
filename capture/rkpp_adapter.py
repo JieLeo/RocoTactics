@@ -87,8 +87,17 @@ def _decode_name(v: Any) -> str:
 # ---------------------------------------------------------------------------
 # 协议摘要 + Schema 解码 → 规范化 BattleTracker 事件
 # ---------------------------------------------------------------------------
+def _is_wish_skill_id(sid: int | None) -> bool:
+    return sid is not None and 7_700_000 <= int(sid) < 7_800_000
+
+
 def _extract_active_skills(raw_list) -> list[int]:
-    """从 PetSkillRoundData 列表提取有效在槽技能，过滤被克隆替换的 ORIGIN(1) 冗余占位。"""
+    """从 PetSkillRoundData 列表提取有效常规 4 技能槽。
+
+    - 过滤被克隆替换的 ORIGIN(1) 冗余占位；
+    - 过滤额外愿力槽（sp_energy_skill != 0，或无槽位/超 4 号位的 770xxxx 愿力冲击）；
+    - 保留真实占常规 1~4 号位的替换技能（如觉醒迪莫特性将 1 号位替换为愿力冲击）。
+    """
     entries = [sr for sr in _as_list(raw_list) if isinstance(sr, dict)]
     if not entries:
         return []
@@ -103,18 +112,32 @@ def _extract_active_skills(raw_list) -> list[int]:
             pos = _iv(sr.get("pos"))
             if pos is not None:
                 cloned_pos.add(pos)
-    skills: list[int] = []
-    for sr in entries:
+    picked: list[tuple[int, int, int]] = []  # (pos_sort, order_idx, sid)
+    seen: set[int] = set()
+    for order_idx, sr in enumerate(entries):
         sid = _norm_skill_id(sr.get("skill_id") or sr.get("id"))
         if not sid:
             continue
-        st_val = _iv(sr.get("skill_change_status"))
+        if (_iv(sr.get("sp_energy_skill")) or 0) != 0:
+            continue
         pos = _iv(sr.get("pos"))
+        orig = _norm_skill_id(sr.get("original_skill_id") or sr.get("change_src_skill"))
+        if _is_wish_skill_id(sid):
+            # 额外 5 号位愿力冲击（pos 为 None / 0 / >4 且非替换原槽位）不占常规 4 槽；
+            # 觉醒迪莫将 1 号位替换为愿力冲击时 pos∈1..4 或带有 orig，正常保留
+            if not ((pos is not None and 1 <= pos <= 4) or (orig is not None and not _is_wish_skill_id(orig))):
+                continue
+        elif pos is not None and pos > 4:
+            continue
+        st_val = _iv(sr.get("skill_change_status"))
         if st_val == 1 and (sid in cloned_srcs or (pos is not None and pos in cloned_pos)):
             continue
-        if sid not in skills:
-            skills.append(sid)
-    return skills
+        if sid not in seen:
+            seen.add(sid)
+            pos_sort = pos if (pos is not None and 1 <= pos <= 4) else (100 + order_idx)
+            picked.append((pos_sort, order_idx, sid))
+    picked.sort(key=lambda x: (x[0], x[1]))
+    return [sid for _, _, sid in picked]
 
 
 class EventConverter:
@@ -617,12 +640,16 @@ class EventConverter:
                 pid = _iv(scs.get("pet_id"))
                 side, slot = self._resolve_unit(pid)
                 sdata = scs.get("skill_data") if isinstance(scs.get("skill_data"), dict) else {}
+                sp_energy_skill = _iv(sdata.get("sp_energy_skill")) or 0
+                if sp_energy_skill != 0:
+                    continue  # 额外愿力大招槽不同步到常规 4 技能槽
                 new_sid = _norm_skill_id(sdata.get("skill_id") or sdata.get("id") or scs.get("skill_id"))
                 old_sid = _norm_skill_id(sdata.get("original_skill_id") or sdata.get("change_src_skill"))
                 pos = _iv(sdata.get("pos"))
                 if side and slot is not None and new_sid:
                     evs.append({"kind": "skill_replace", "side": side, "slot": slot,
-                                "new_skill_id": new_sid, "old_skill_id": old_sid, "pos": pos})
+                                "new_skill_id": new_sid, "old_skill_id": old_sid, "pos": pos,
+                                "sp_energy_skill": sp_energy_skill})
 
         return evs
 

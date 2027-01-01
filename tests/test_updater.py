@@ -147,9 +147,17 @@ def test_derive_buff_mods():
     }
     derived = updater.derive_buff_mods({"buff_base_ids": [101, 101, 102, 103, 104]}, bb)
     assert derived == {"phyAtkPercent": 20, "magAtkPercent": -15, "speedPercent": 20, "flatPowerBonus": 25}
-    # 已有人工校对值优先保留
-    kept = updater.derive_buff_mods({"buff_base_ids": [101]}, bb, existing_mods={"comboDelta": 1})
-    assert kept == {"comboDelta": 1}
+    # 最新 BUFFBASE_CONF 推导优先覆盖陈旧数值，同时保留不可推导的人工扩展键（如 comboDelta）
+    kept = updater.derive_buff_mods(
+        {"buff_base_ids": [101]}, bb, existing_mods={"phyAtkPercent": 99, "comboDelta": 1}
+    )
+    assert kept == {"phyAtkPercent": 10, "comboDelta": 1}
+    # 若新表无推导结果，回退保留已有人工校对值
+    assert updater.derive_buff_mods({"buff_base_ids": []}, bb, existing_mods={"comboFixed": 2}) == {"comboFixed": 2}
+    # classify_buff_flags 正确区分 is_clean_when_rest == 1（离场清）、2（仅死亡清，切宠保留）与 BGS_AREA(26)
+    assert updater.classify_buff_flags({"is_clean_when_rest": 1, "buff_groupsigns": [0]}) == (1, 0)
+    assert updater.classify_buff_flags({"is_clean_when_rest": 2, "buff_groupsigns": [0]}) == (0, 0)
+    assert updater.classify_buff_flags({"is_clean_when_rest": 1, "buff_groupsigns": [26]}) == (0, 1)
     # 非 order=1 / order=23 的无关 buffbase 不得误解析为威力/速度（防止 21500040 order=150 类误解析）
     bb_non_power = {
         "2150004": {
@@ -162,9 +170,19 @@ def test_derive_buff_mods():
         },
     }
     assert updater.derive_buff_mods({"buff_base_ids": [2150004, 2800051]}, bb_non_power) == {}
-    # 确认线上库中 21500040 / 20930080 已清零
+    # 确认线上库新旧 Buff 推导与生命周期分类均精确同步
     real_db = RocoDatabase()
     assert real_db.buff_mods(21500040) == {} and real_db.buff_mods(20930080) == {}
+    assert real_db.buff_mods(20011523) == {"phyAtkPercent": 40, "magAtkPercent": 40}
+    assert real_db.buff_scope(20011523) == "persist"
+    assert real_db.buff_mods(20230571) == {"powerPercent": 15, "allowedMoveTypes": ["地"]}
+    assert real_db.buff_mods(20230570) == {"powerPercentByType": {"地": 15, "机械": 10}}
+    assert real_db.buff_mods(20111890) == {"damageTakenPercent": -20, "allowedMoveTypes": ["普通"]}
+    assert real_db.buff_scope(20111890) == "persist"
+    assert real_db.buff_mods(20111650) == {}  # 光度-I（能耗条件减伤）不得误判为无条件 -50%
+    assert real_db.buff_mods(20520241) == {"powerPercent": 10}
+    assert real_db.buff_mods(20642540) == {"ignoreResist": True}
+    assert real_db.buff_mods(20010046).get("priorityDelta") == 1
 
 
 def test_build_proto_schema_from_embedded_all_pb():
@@ -325,3 +343,21 @@ def test_bundled_nrc_unpack_exe_ready():
     proc = subprocess.run([str(exe), "--help"], capture_output=True, text=True, encoding="utf-8")
     assert proc.returncode == 0
     assert "--paks" in proc.stdout and "NRC/Content/ScriptC/Data/Bin/" in proc.stdout
+
+
+def test_unpack_paks_aborts_on_unloaded_vfx(tmp_path, monkeypatch):
+    paks_dir = tmp_path / "Paks"
+    paks_dir.mkdir()
+    (paks_dir / "a.pak").write_bytes(b"PAK")
+    fake_exe = tmp_path / "NrcUnpack.exe"
+    fake_exe.write_bytes(b"EXE")
+
+    class _FakeProc:
+        stdout = io.StringIO("MOUNTED 103 1000\nUNLOADED 43\nTOTAL 10 0\nDONE 10 0 0\n")
+
+        def wait(self, timeout=None):
+            return 0
+
+    monkeypatch.setattr(updater.subprocess, "Popen", lambda *a, **kw: _FakeProc())
+    with pytest.raises(RuntimeError, match="43 个游戏 pak 包未能挂载"):
+        updater.unpack_paks(paks_dir, out_dir=tmp_path / "out", unpacker_path=fake_exe)

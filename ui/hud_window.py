@@ -63,13 +63,14 @@ class PetPicker(QDialog):
 
     def _search(self, text):
         self.lst.clear()
-        pets = (
-            self.db.search_pets(text, 60)
-            if text.strip()
-            else [p for p in self.db.pets.values() if "已废弃" not in p.name][:60]
-        )
+        pets = self.db.search_pets(text, 60)
         for p in pets:
-            self.lst.addItem(f"{p.name}  [{'/'.join(p.types)}]  #{p.id}")
+            same_name_cnt = sum(
+                1 for x in self.db.pets_by_name.get(p.name, ())
+                if self.db.is_playable_pet(x)
+            )
+            label = f"{p.name}（{p.form}）" if (p.form and same_name_cnt > 1) else p.name
+            self.lst.addItem(f"{label}  [{'/'.join(p.types)}]  #{p.id}")
             self.lst.item(self.lst.count() - 1).setData(Qt.UserRole, p.id)
 
     def result_pet(self):
@@ -385,6 +386,10 @@ class HudWindow(QWidget):
         self.en_buffs = QLabel("")
         self.en_buffs.setWordWrap(True)
         self.en_buffs.setToolTip("琥珀色[印]=场地印记(换宠留场)｜紫色=随宠持久(如冻结，离场保留)｜灰蓝=临时(离场清除)")
+        self.en_eor = QLabel("")
+        self.en_eor.setStyleSheet("color:#c7cfe0;font-size:11px;")
+        self.en_eor.setWordWrap(True)
+        self.en_eor.hide()
         self.en_speed = QLabel("")
         self.en_speed.setWordWrap(True)
         self.en_stats = QLabel("")
@@ -399,7 +404,7 @@ class HudWindow(QWidget):
         self.en_notes = QLabel("")
         self.en_notes.setStyleSheet("color:#8fb3ff;font-size:11px;")
         self.en_notes.setWordWrap(True)
-        for w in (self.en_head, self.en_hp, self.en_buffs, self.en_speed, self.en_stats):
+        for w in (self.en_head, self.en_hp, self.en_buffs, self.en_eor, self.en_speed, self.en_stats):
             bl.addWidget(w)
         bl.addLayout(slot_l)
         bl.addWidget(self.en_notes)
@@ -416,9 +421,14 @@ class HudWindow(QWidget):
         self.my_buffs = QLabel("")
         self.my_buffs.setWordWrap(True)
         self.my_buffs.setToolTip("琥珀色[印]=场地印记(换宠留场)｜紫色=随宠持久(如冻结，离场保留)｜灰蓝=临时(离场清除)")
+        self.my_eor = QLabel("")
+        self.my_eor.setStyleSheet("color:#c7cfe0;font-size:11px;")
+        self.my_eor.setWordWrap(True)
+        self.my_eor.hide()
         bl.addWidget(self.my_head)
         bl.addWidget(self.my_hp)
         bl.addWidget(self.my_buffs)
+        bl.addWidget(self.my_eor)
         self.rows = [DamageRow() for _ in range(4)]
         for r in self.rows:
             bl.addWidget(r)
@@ -600,6 +610,8 @@ class HudWindow(QWidget):
         sub = max(9, self.font_px - 1)
         self.setStyleSheet(styles.build_qss(self.font_px))
         self.status_lb.setStyleSheet(f"color:#9aa3b8;font-size:{sub}px;")
+        self.en_eor.setStyleSheet(f"color:#c7cfe0;font-size:{sub}px;")
+        self.my_eor.setStyleSheet(f"color:#c7cfe0;font-size:{sub}px;")
         self.en_notes.setStyleSheet(f"color:#8fb3ff;font-size:{sub}px;")
         self.last_lb.setStyleSheet(f"color:#9aa3b8;font-size:{sub}px;")
         self.en_hp.set_font_px(self.font_px)
@@ -727,6 +739,34 @@ class HudWindow(QWidget):
                 parts.append(f'<span style="background:#3a4a6a;border-radius:3px;padding:0 4px">{name}{cnt}</span>')
         return " ".join(parts)
 
+    @staticmethod
+    def _eor_html(eor: dict | None) -> str:
+        if not eor:
+            return ""
+        segs: list[str] = []
+        if eor.get("blocked"):
+            segs.append(f'<span style="color:#9aa3b8">回合末：{eor.get("reason") or "屏蔽"}</span>')
+        elif eor.get("items"):
+            parts = []
+            for it in eor["items"]:
+                d = int(it["delta"])
+                stk = f'×{it["stacks"]}' if (it.get("stacks") or 1) > 1 else ""
+                m = f'({it["mult"]}次)' if (it.get("mult") or 1) > 1 else ""
+                col = "#ff9a9a" if d < 0 else "#4cd964"
+                sign = "+" if d > 0 else ""
+                parts.append(f'<span style="color:{col}">{it["label"]}{stk}{m} {sign}{d}</span>')
+            net = int(eor.get("net") or 0)
+            hdr_col = "#ff9a9a" if net < 0 else "#4cd964" if net > 0 else "#9aa3b8"
+            if eor.get("lethal"):
+                tail = ' → <b style="color:#ff5a5a">回合末倒下</b>'
+            else:
+                tail = f' → <b>剩 {eor["hp_after"]}</b>'
+            segs.append(f'<span style="color:{hdr_col}">回合末</span> ' + " · ".join(parts) + tail)
+        el = eor.get("electric")
+        if el:
+            segs.append(f'<span style="color:#ffd479">⚡引电{el["stacks"]}/2(满层-{el["burst"]})</span>')
+        return " ｜ ".join(segs)
+
     # ------------------------------------------------------------ 渲染
     def refresh(self):
         s = self.tracker.snapshot()
@@ -752,11 +792,16 @@ class HudWindow(QWidget):
             en_b = self._buffs_html(en["buffs"])
             self.en_buffs.setText(en_b)
             self.en_buffs.setVisible(bool(en_b))
+            en_e = self._eor_html(s.get("enemy_eor"))
+            self.en_eor.setText(en_e)
+            self.en_eor.setVisible(bool(en_e))
         else:
             self.en_head.setText("等待对局…（菜单可手动设置/演示/抓包）")
             self.en_hp.set_values(0, 0)
             self.en_buffs.setText("")
             self.en_buffs.hide()
+            self.en_eor.setText("")
+            self.en_eor.hide()
         sp = s["speed"]
         self.en_speed.setText(
             f'<b>速度</b> 我 {sp["my"][0]}{"" if sp["my"][0] == sp["my"][1] else "-" + str(sp["my"][1])} vs 敌 {sp["enemy"][0]}-{sp["enemy"][1]}  '
@@ -781,18 +826,44 @@ class HudWindow(QWidget):
             my_b = self._buffs_html(my["buffs"])
             self.my_buffs.setText(my_b)
             self.my_buffs.setVisible(bool(my_b))
+            my_e = self._eor_html(s.get("my_eor"))
+            self.my_eor.setText(my_e)
+            self.my_eor.setVisible(bool(my_e))
         else:
             self.my_head.setText("我方精灵未识别")
             self.my_hp.set_values(0, 0)
             self.my_buffs.setText("")
             self.my_buffs.hide()
+            self.my_eor.setText("")
+            self.my_eor.hide()
         for i, r in enumerate(self.rows):
             r.set_preview(s["my_skills"][i] if i < len(s["my_skills"]) else None)
         if s["threats"]:
             parts = []
             for t in s["threats"]:
-                rng = str(t["min"]) if t["min"] == t["max"] else f'{t["min"]}-{t["max"]}'
-                parts.append(f'{t["name"]} {rng}({t["ko"]})')
+                ctr = t.get("counter")
+                if t.get("min") is not None:
+                    ex = t.get("extra")
+                    lo, hi = (ex["total_min"], ex["total_max"]) if ex else (t["min"], t["max"])
+                    star = '<span style="color:#d2a8ff">✦</span>' if ex else ""
+                    rng = (str(lo) if lo == hi else f"{lo}-{hi}") + star
+                    ko_s = t.get("eor_ko") or (ex["total_ko"] if ex else t["ko"])
+                    if ctr and ctr.get("min") is not None:
+                        c_ex = ctr.get("extra")
+                        clo, chi = (c_ex["total_min"], c_ex["total_max"]) if c_ex else (ctr["min"], ctr["max"])
+                        c_star = '<span style="color:#d2a8ff">✦</span>' if c_ex else ""
+                        c_rng = (str(clo) if clo == chi else f"{clo}-{chi}") + c_star
+                        c_ko_s = ctr.get("eor_ko") or (c_ex["total_ko"] if c_ex else ctr["ko"])
+                        parts.append(f'{t["name"]} {rng}/<span style="color:#ffd479">应</span>{c_rng}({c_ko_s})')
+                    else:
+                        parts.append(f'{t["name"]} {rng}({ko_s})')
+                elif ctr and ctr.get("min") is not None:
+                    c_ex = ctr.get("extra")
+                    clo, chi = (c_ex["total_min"], c_ex["total_max"]) if c_ex else (ctr["min"], ctr["max"])
+                    c_star = '<span style="color:#d2a8ff">✦</span>' if c_ex else ""
+                    c_rng = (str(clo) if clo == chi else f"{clo}-{chi}") + c_star
+                    c_ko_s = ctr.get("eor_ko") or (c_ex["total_ko"] if c_ex else ctr["ko"])
+                    parts.append(f'{t["name"]} <span style="color:#ffd479">应</span>{c_rng}({c_ko_s})')
             self.threat_lb.setText("<span style='color:#ff9a9a'>⚠ 对方威胁</span> " + "；".join(parts))
             self.threat_lb.show()
         else:
@@ -801,6 +872,11 @@ class HudWindow(QWidget):
         self.my_roster.set_team([p for p in s["my_team"] if p])
         self.last_lb.setText(s["last"])
         if not self.collapsed:
-            need_h = self.sizeHint().height()
+            if self.body.layout():
+                self.body.layout().activate()
+            if self.layout():
+                self.layout().activate()
+            hfw = self.layout().heightForWidth(self.width()) if self.layout() and self.layout().hasHeightForWidth() else 0
+            need_h = max(self.sizeHint().height(), hfw)
             if not self._user_resized or need_h > self.height():
                 self.resize(self.width(), need_h)

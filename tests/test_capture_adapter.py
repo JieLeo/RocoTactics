@@ -443,6 +443,87 @@ def test_new_pvp_protocol_fields_temp_level_max_energy_actual_cost_and_clone():
     assert tr.team["enemy"][0].skills == []
 
 
+def test_wish_skill_extra_slot_protection_and_dimo_slot1_replace():
+    """额外愿力冲击不占用常规 4 槽；觉醒迪莫特性将 1 号位替换为愿力冲击时正常原地替换。"""
+    from core.battle_tracker import BattleTracker
+    from core.database import RocoDatabase
+
+    db = RocoDatabase()
+    tr = BattleTracker(db)
+    c = EventConverter()
+    c.my_uin = 10001
+
+    # 进场：skill_round_data 中混入 sp_energy_skill=1 与 pos=5 的额外愿力冲击，应被过滤，保留原 4 招
+    enter = {
+        "round": 1,
+        "init_info": {
+            "battle_id": 99002, "battler_uin": 10001,
+            "player_team": [
+                {"base": {"role_uin": 10001}, "pets": [
+                    {"battle_inside_pet_info": {
+                        "pet_id": 201, "base_conf_id": 5025, "pos": 1, "is_entered": True,
+                        "battle_attr": [0, 360, 200, 280, 200, 210, 260] + [0] * 18 + [360],
+                        "skill_round_data": [
+                            {"skill_id": 7700005, "pos": 0, "sp_energy_skill": 1},
+                            {"skill_id": 7060170, "pos": 1},
+                            {"skill_id": 7060240, "pos": 2},
+                            {"skill_id": 7060250, "pos": 3},
+                            {"skill_id": 7060260, "pos": 4},
+                            {"skill_id": 7700001, "pos": 5},
+                        ],
+                    }, "battle_common_pet_info": {"level": 60, "energy": 10}},
+                ]},
+            ],
+            "enemy_team": [
+                {"base": {"role_uin": 20002}, "pets": [
+                    {"battle_inside_pet_info": {
+                        "pet_id": 401, "base_conf_id": 3006, "pos": 1, "is_entered": True,
+                        "is_player_enemy": True,
+                        "battle_attr": [0, 360] + [0] * 23 + [360],
+                    }, "battle_common_pet_info": {"level": 60, "energy": 10}},
+                ]},
+            ],
+        },
+    }
+    for e in c.convert("battle_enter", {}, decoded=enter, opcode=0x1316):
+        tr.on_event(e)
+    assert tr.team["my"][0].skills == [7060170, 7060240, 7060250, 7060260]
+
+    # 额外愿力槽通过 skill_change_sync_info 同步（sp_energy_skill=1 或 pos=0 / pos=5）：绝不覆盖 1 号位
+    perf_extra = {
+        "perform_cmd": {
+            "round": 1, "seq_num": 1,
+            "perform_info": [
+                {"type": {"value": 19}, "group_id": 1, "exec_index": 1,
+                 "sync_data": {"skill_change_sync_info": [
+                     {"pet_id": 201, "skill_data": {"skill_id": 7700005, "pos": 0, "sp_energy_skill": 1}},
+                     {"pet_id": 201, "skill_data": {"skill_id": 7700005, "pos": 0}},
+                     {"pet_id": 201, "skill_data": {"skill_id": 7700005, "pos": 5}},
+                 ]}},
+            ],
+        }
+    }
+    for e in c.convert("pvp_perform", {}, decoded=perf_extra, opcode=0x13FC):
+        tr.on_event(e)
+    assert tr.team["my"][0].skills == [7060170, 7060240, 7060250, 7060260]
+
+    # 觉醒迪莫特性触发：将 1 号位 (pos=1, original_skill_id=7060170) 替换为光系愿力冲击 (7700005)
+    perf_dimo = {
+        "perform_cmd": {
+            "round": 2, "seq_num": 2,
+            "perform_info": [
+                {"type": {"value": 19}, "group_id": 2, "exec_index": 1,
+                 "sync_data": {"skill_change_sync_info": [
+                     {"pet_id": 201, "skill_data": {"skill_id": 7700005, "original_skill_id": 7060170, "pos": 1, "sp_energy_skill": 0}},
+                 ]}},
+            ],
+        }
+    }
+    for e in c.convert("pvp_perform", {}, decoded=perf_dimo, opcode=0x13FC):
+        tr.on_event(e)
+    assert tr.team["my"][0].skills == [7700005, 7060240, 7060250, 7060260]
+
+
 def test_rkpp_import_and_ifaces():
     svc = CaptureService(lambda e: None)
     ifaces = svc.list_interfaces()

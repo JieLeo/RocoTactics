@@ -84,3 +84,68 @@ def test_update_dialog_smoke(app, tmp_path):
         {"id": 20010038, "name": "", "n": 1, "scope": "persist"},
     ])
     assert "印·攻击印记×2" in html and "冻结" in html and "物攻等级提升" in html and "固" not in html
+
+
+def test_counter_preview_ui(app, tmp_path):
+    db = RocoDatabase()
+    tr = BattleTracker(db)
+    w = HudWindow(db, tr)
+    w.show()
+    tr.set_pet("my", 0, db.find_pet("火神"))
+    tr.set_pet("enemy", 0, db.find_pet("火神"))
+    tr.set_active("my", 0)
+    tr.set_active("enemy", 0)
+    # 我方携带：偷袭(双值)、虫击(双值+克制变化)、硬门(变化/应对)、火焰箭(单值)
+    tr.active_pet("my").skills = [7020490, 7130150, 7140180, 7040370]
+    # 敌方已暴露：偷袭、虫击、硬门
+    tr.active_pet("enemy").skills = [7020490, 7130150, 7140180]
+    w.refresh()
+
+    # 我方 4 行：前 3 行显示“应”双值，第 4 行保持单值
+    assert "应" in w.rows[0].dmg.text() and "<br>" in w.rows[0].ko.text()
+    assert "×0.5" in w.rows[1].eff.text() and "×1" in w.rows[1].eff.text()
+    assert "无视系别抵抗" in w.rows[1].toolTip()
+    assert "变化技能" in w.rows[2].dmg.text() and "应" in w.rows[2].dmg.text()
+    assert "应" not in w.rows[3].dmg.text()
+
+    # 敌方槽位与威胁栏同样包含“应”双值
+    assert "应" in w.en_slots[0].text() and "应对时预计伤害" in w.en_slots[0].toolTip()
+    assert "应" in w.en_slots[1].text() and "无视系别抵抗" in w.en_slots[1].toolTip()
+    assert "变化" in w.en_slots[2].text() and "应" in w.en_slots[2].text()
+    assert "应" in w.threat_lb.text()
+
+    out = tmp_path / "hud_counter.png"
+    assert w.grab().save(str(out))
+    w.close()
+
+
+def test_indirect_and_starfall_ui(app, tmp_path):
+    db = RocoDatabase()
+    tr = BattleTracker(db)
+    w = HudWindow(db, tr)
+    w.show()
+    tr.set_pet("my", 0, db.find_pet("火神"))
+    grass_pet = next(p for p in db.pets.values() if db.is_playable_pet(p) and p.types == ("草",))
+    tr.set_pet("enemy", 0, grass_pet)
+    tr.set_active("my", 0)
+    tr.set_active("enemy", 0)
+    me, en = tr.active_pet("my"), tr.active_pet("enemy")
+    en.max_hp = en.cur_hp = 300
+    en.buffs[20070010] = 2  # 中毒
+    en.buffs[20940010] = 4  # 星陨 4 层
+    en.buffs[20011586] = 1  # 引电 1 层
+    me.skills = [7040370, 7190220, 7190520, 7020490]  # 火焰箭(引爆)、空间压迫(幻不引爆)、引力偏转(应对星陨)、偷袭(应对+引爆)
+    en.skills = [7020490]
+    me.buffs[20940010] = 3  # 我方也挂星陨，验证敌方 Chip 的 ✦ 标识
+    w.refresh()
+
+    assert w.en_eor.isVisible() and "回合末" in w.en_eor.text() and "引电1/2" in w.en_eor.text()
+    assert "+星" in w.rows[0].dmg.text() and "星陨(4层)" in w.rows[0].toolTip()
+    assert "+星" not in w.rows[1].dmg.text()  # 幻系不引爆
+    assert "变化技能" in w.rows[2].dmg.text() and "应" in w.rows[2].dmg.text()  # 引力偏转应对触发星陨
+    assert "+星" in w.rows[3].dmg.text() and "应" in w.rows[3].dmg.text()
+    assert "✦" in w.en_slots[0].text() and "星陨" in w.en_slots[0].toolTip()
+
+    out = tmp_path / "hud_indirect.png"
+    assert w.grab().save(str(out))
+    w.close()

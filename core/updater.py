@@ -71,6 +71,17 @@ _BUFFBASE_ATTR_PCT = {
     35: ("phyDefPercent", -1.0),
     36: ("magDefPercent", -1.0),
 }
+# order=1 且 mode=1 时，基础属性 ID 2..5 也表示对应攻防百分比（如 20111680 守夜）
+_BUFFBASE_DIRECT_ATTR_PCT = {
+    2: "phyAtkPercent",
+    3: "magAtkPercent",
+    4: "phyDefPercent",
+    5: "magDefPercent",
+}
+# 不可从基础 order 推导的人工校对保留键（覆盖同步时保留）
+_PRESERVED_EXTRA_MOD_KEYS = ("comboDelta", "comboFixed", "carryToSwarm")
+# 孤岛放逐/飞身刺等运行期无名全局百分比威力 Buff ID（order=108, vals[1]==[2], vals[2]==[2]）
+_NAMELESS_PCT_POWER_BUFF_IDS = frozenset({21080370, 21080380, 21080390, 23000130})
 
 # ATTRIBUTE_CONF 18 系技能强化 (39..57) 与技能抗性 (58..76)
 _BUFFBASE_ELEM_ENHANCE = {
@@ -226,7 +237,8 @@ def classify_buff_flags(
         ) else 0
         if is_area:
             return (0, 1)
-        # all.pb BuffCleanWhenRestType: 1=离场(休息)清除；2=BUFF_CLEAN_WHEN_REST_TYPE_DEAD 仅死亡清除（切宠保留，如冻结）；缺省=不清除\r\n        return (1 if row.get("is_clean_when_rest") == 1 else 0, 0)
+        # all.pb BuffCleanWhenRestType: 1=离场(休息)清除；2=BUFF_CLEAN_WHEN_REST_TYPE_DEAD 仅死亡清除（切宠保留，如冻结）；缺省=不清除
+        return (1 if row.get("is_clean_when_rest") == 1 else 0, 0)
 
     # 仅在旧版扁平 JSON 缺少原生字段时使用语义回退
     nm = name or (row.get("name") or "")
@@ -238,6 +250,12 @@ def classify_buff_flags(
     if any(k in nm for k in ("冻结", "萌化")) or "永久" in ds:
         return (0, 0)
     return (1, 0)
+
+
+def _ensure_pet_form_column(db: sqlite3.Connection) -> None:
+    cols = {r[1] for r in db.execute("PRAGMA table_info(pets)")}
+    if "form" not in cols:
+        db.execute("ALTER TABLE pets ADD COLUMN form TEXT NOT NULL DEFAULT ''")
 
 
 def _ensure_buff_scope_columns(db: sqlite3.Connection) -> None:
@@ -255,21 +273,31 @@ def derive_buff_mods(
 ) -> dict[str, Any]:
     """根据 BUFF_CONF.buff_base_ids 与 BUFFBASE_CONF 推导战斗乘区修正。
 
-    若数据库中已有人工校对的修正（existing_mods），优先保留人工校对值，
-    新版本新增 Buff 则自动从 BUFFBASE_CONF 参数推导出攻防/速度/威力修正。
+    总是优先从最新 BUFFBASE_CONF 推导数值（避免游戏平衡性调整后旧值滞留，如 指挥家 +30%→+40%），
+    仅对无法直接从基础 order 推导的特殊人工键（如 comboDelta / comboFixed / carryToSwarm）保留旧值；
+    若最新表推导结果为空，则回退保留 existing_mods。
     """
-    if existing_mods:
-        return dict(existing_mods)
     if not buffbase_rows:
-        return {}
+        return dict(existing_mods) if existing_mods else {}
     base_ids = buff_row.get("buff_base_ids") or []
     if not isinstance(base_ids, list):
-        return {}
+        return dict(existing_mods) if existing_mods else {}
+
+    try:
+        bid_i = int(buff_row.get("id") or 0)
+    except (TypeError, ValueError):
+        bid_i = 0
 
     acc: dict[str, float] = {}
-    allowed_types: list[str] = []
+    elem_acc: dict[str, dict[str, float]] = {}
     extra_meta: dict[str, Any] = {}
     bdesc = _strip_tags(buff_row.get("desc") or "")
+
+    def _add_elem(key: str, elems: list[str], delta: float) -> None:
+        mp = elem_acc.setdefault(key, {})
+        for el in elems:
+            mp[el] = mp.get(el, 0.0) + delta
+
     for bbid in base_ids:
         bb = buffbase_rows.get(str(bbid))
         if not isinstance(bb, dict):
@@ -288,69 +316,108 @@ def derive_buff_mods(
             if a0 in _BUFFBASE_ATTR_PCT and isinstance(a2, (int, float)):
                 key, sign = _BUFFBASE_ATTR_PCT[a0]
                 acc[key] = acc.get(key, 0.0) + sign * (float(a2) / 100.0)
+            elif a0 in _BUFFBASE_DIRECT_ATTR_PCT and a1 == 1 and isinstance(a2, (int, float)):
+                key = _BUFFBASE_DIRECT_ATTR_PCT[a0]
+                acc[key] = acc.get(key, 0.0) + (float(a2) / 100.0)
             elif a0 == 6 and isinstance(a2, (int, float)):
                 if a1 == 1:
                     acc["speedPercent"] = acc.get("speedPercent", 0.0) + (float(a2) / 100.0)
                 elif a1 == 0:
                     acc["speedFlat"] = acc.get("speedFlat", 0.0) + float(a2)
             elif a0 in _BUFFBASE_ELEM_ENHANCE and isinstance(a2, (int, float)) and a2 != 0:
-                acc["powerPercent"] = acc.get("powerPercent", 0.0) + (float(a2) / 100.0)
-                el = _BUFFBASE_ELEM_ENHANCE[a0]
-                if el not in allowed_types:
-                    allowed_types.append(el)
+                _add_elem("powerPercent", [_BUFFBASE_ELEM_ENHANCE[a0]], float(a2) / 100.0)
             elif a0 in _BUFFBASE_ELEM_RESIST and isinstance(a2, (int, float)) and a2 != 0:
-                acc["damageTakenPercent"] = acc.get("damageTakenPercent", 0.0) - (float(a2) / 100.0)
-                el = _BUFFBASE_ELEM_RESIST[a0]
-                if el not in allowed_types:
-                    allowed_types.append(el)
-        # 2) order=11 承伤百分比修正（如 冥龙之盾 -50%、圣龙的心愿/守护 +30%、恶龙的奢望 +40%）
+                _add_elem("damageTakenPercent", [_BUFFBASE_ELEM_RESIST[a0]], -(float(a2) / 100.0))
+        # 2) order=11 承伤百分比修正（含通用与单系定向保护；要求 vals[5:] 全为 [0] 以排除能耗阈值等条件减伤）
         elif (
             order == 11
             and len(vals) >= 6
-            and vals[0] == [0]
             and vals[1] in ([0], [2, 3])
             and vals[2] == [0]
             and vals[3] == [0]
-            and vals[5] == [0]
+            and all(v == [0] for v in vals[5:])
             and len(vals[4]) == 1
             and isinstance(vals[4][0], (int, float))
             and vals[4][0] != 0
             and ("受到" in bdesc or "伤害" in bdesc)
         ):
-            acc["damageTakenPercent"] = acc.get("damageTakenPercent", 0.0) + (float(vals[4][0]) / 100.0)
+            delta = float(vals[4][0]) / 100.0
+            if vals[0] == [0]:
+                acc["damageTakenPercent"] = acc.get("damageTakenPercent", 0.0) + delta
+            else:
+                elems = [ELEMENT_BY_ID[x] for x in vals[0] if x in ELEMENT_BY_ID]
+                if elems:
+                    _add_elem("damageTakenPercent", elems, delta)
             m_lv = re.search(r"低于\s*(\d+)\s*级", bdesc)
             if m_lv:
                 extra_meta["maxTargetLevel"] = int(m_lv.group(1))
-        # 3) order=108 固定技能威力修正（如 剪影 技能威力+20）
+        # 3) order=108 全技能威力修正（vals[0]=[1], vals[1]=[2]）与先手档位修正（vals[0]=[4]）
         elif (
             order == 108
             and len(vals) >= 4
-            and vals[0] == [1]
-            and vals[2] == [1]
             and len(vals[3]) == 1
             and isinstance(vals[3][0], (int, float))
             and vals[3][0] != 0
-            and "威力" in bdesc
         ):
-            acc["flatPowerBonus"] = acc.get("flatPowerBonus", 0.0) + float(vals[3][0])
-        # 4) order=167 局内临时等级增减（如 成长的圣龙、等级提升）
+            if vals[0] == [1] and vals[1] == [2]:
+                if vals[2] == [1] and "威力" in bdesc:
+                    acc["flatPowerBonus"] = acc.get("flatPowerBonus", 0.0) + float(vals[3][0])
+                elif vals[2] == [2] and ("威力" in bdesc or bid_i in _NAMELESS_PCT_POWER_BUFF_IDS):
+                    acc["powerPercent"] = acc.get("powerPercent", 0.0) + (float(vals[3][0]) / 100.0)
+            elif vals[0] == [4] and vals[2] == [1]:
+                acc["priorityDelta"] = acc.get("priorityDelta", 0.0) + float(vals[3][0])
+        # 4) order=64 特殊效果（如 20642540 结网：无视系别抵抗 effect 1008001）
+        elif order == 64 and ((len(vals) >= 5 and 1008001 in vals[4]) or "无视系别抵抗" in bdesc):
+            extra_meta["ignoreResist"] = True
+        # 5) order=167 局内临时等级增减（如 成长的圣龙、等级提升）
         elif order == 167 and len(vals) == 1 and len(vals[0]) == 1 and isinstance(vals[0][0], (int, float)) and vals[0][0] != 0:
             acc["tempLevelDelta"] = acc.get("tempLevelDelta", 0.0) + float(vals[0][0])
-        # 5) order=23 的 12 参数技能威力 Buff: vals[4]=[1(百分比)/2(固定威力)], vals[5]=[数值]
-        elif order in (None, 23) and len(vals) >= 6 and len(vals[4]) >= 1 and len(vals[5]) >= 1:
+        # 6) order=23 的 12 参数技能威力 Buff: vals[4]=[1(百分比)/2(固定威力)], vals[5]=[数值]
+        elif (
+            order in (None, 23)
+            and len(vals) >= 6
+            and len(vals[4]) >= 1
+            and len(vals[5]) >= 1
+            and (order is None or (vals[1] in ([0], [2, 3]) and vals[2] == [0] and vals[3] == [0]))
+        ):
             mode, amount = vals[4][0], vals[5][0]
-            # 仅对无特定元素限制的通用威力加生效（vals[0]==[0]）
-            if vals[0] == [0] and isinstance(amount, (int, float)) and amount != 0:
-                if mode == 1:
-                    acc["powerPercent"] = acc.get("powerPercent", 0.0) + (float(amount) / 100.0)
-                elif mode == 2:
-                    acc["flatPowerBonus"] = acc.get("flatPowerBonus", 0.0) + float(amount)
+            if isinstance(amount, (int, float)) and amount != 0:
+                if vals[0] == [0]:
+                    if mode == 1:
+                        acc["powerPercent"] = acc.get("powerPercent", 0.0) + (float(amount) / 100.0)
+                    elif mode == 2:
+                        acc["flatPowerBonus"] = acc.get("flatPowerBonus", 0.0) + float(amount)
+                elif bdesc:
+                    elems = [ELEMENT_BY_ID[x] for x in vals[0] if x in ELEMENT_BY_ID]
+                    if elems:
+                        if mode == 1:
+                            _add_elem("powerPercent", elems, float(amount) / 100.0)
+                        elif mode == 2:
+                            _add_elem("flatPowerBonus", elems, float(amount))
 
     out: dict[str, Any] = {k: _clean_num(v) for k, v in acc.items() if abs(v) > 1e-9}
+    allowed_types: list[str] = []
+    for key, el_map in elem_acc.items():
+        cleaned = {el: _clean_num(val) for el, val in el_map.items() if abs(val) > 1e-9}
+        if not cleaned:
+            continue
+        uniq_vals = set(cleaned.values())
+        if len(uniq_vals) == 1 and key not in out and (not allowed_types or set(allowed_types) == set(cleaned)):
+            out[key] = next(iter(uniq_vals))
+            allowed_types = list(cleaned.keys())
+        else:
+            extra_meta[f"{key}ByType"] = cleaned
     if allowed_types and out:
         out["allowedMoveTypes"] = allowed_types
     out.update(extra_meta)
-    return out
+
+    if out:
+        if existing_mods:
+            for k in _PRESERVED_EXTRA_MOD_KEYS:
+                if k in existing_mods and k not in out:
+                    out[k] = existing_mods[k]
+        return out
+    return dict(existing_mods) if existing_mods else {}
 
 
 def _apply_tables_to_lite_db(
@@ -371,6 +438,7 @@ def _apply_tables_to_lite_db(
     try:
         db.execute("BEGIN")
         if petbase:
+            _ensure_pet_form_column(db)
             lv = level_skill or {}
             rows = []
             for pid, p in petbase.items():
@@ -393,8 +461,18 @@ def _apply_tables_to_lite_db(
                     int(p.get("max_energy") or 10),
                     int(p.get("pet_feature") or 0),
                     ",".join(str(x) for x in pool),
+                    (p.get("form") or "").strip(),
                 ))
-            db.executemany("INSERT OR REPLACE INTO pets VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+            db.executemany(
+                "INSERT OR REPLACE INTO pets(id,name,types,hp,patk,matk,pdef,mdef,spd,max_energy,trait_id,skill_pool,form) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                rows,
+            )
+            if len(rows) >= 500:
+                valid_ids = {r[0] for r in rows}
+                stale_ids = [(r[0],) for r in db.execute("SELECT id FROM pets") if r[0] not in valid_ids]
+                if stale_ids:
+                    db.executemany("DELETE FROM pets WHERE id=?", stale_ids)
             res["pets"] = len(rows)
 
         if skill:
@@ -425,6 +503,11 @@ def _apply_tables_to_lite_db(
                     _strip_tags(s.get("desc") or ""),
                 ))
             db.executemany("INSERT OR REPLACE INTO skills VALUES(?,?,?,?,?,?,?,?)", rows)
+            if len(rows) >= 500:
+                valid_ids = {r[0] for r in rows}
+                stale_ids = [(r[0],) for r in db.execute("SELECT id FROM skills") if r[0] not in valid_ids]
+                if stale_ids:
+                    db.executemany("DELETE FROM skills WHERE id=?", stale_ids)
             res["skills"] = len(rows)
 
         if buff:
@@ -466,6 +549,11 @@ def _apply_tables_to_lite_db(
                 "INSERT OR REPLACE INTO buffs(id,name,desc,mods,clean_on_rest,is_area) VALUES(?,?,?,?,?,?)",
                 rows,
             )
+            if len(rows) >= 500:
+                valid_ids = {r[0] for r in rows}
+                stale_ids = [(r[0],) for r in db.execute("SELECT id FROM buffs") if r[0] not in valid_ids]
+                if stale_ids:
+                    db.executemany("DELETE FROM buffs WHERE id=?", stale_ids)
             res["buffs"] = len(rows)
 
         db.execute("DROP TABLE IF EXISTS pvp_usage")
@@ -872,6 +960,7 @@ def unpack_paks(
 
     mounted_vfs = 0
     mounted_files = 0
+    unloaded_vfs = 0
     exported = 0
     skipped = 0
     failed = 0
@@ -900,6 +989,8 @@ def unpack_paks(
                 mounted_vfs, mounted_files = int(parts[1]), int(parts[2])
                 if on_status:
                     on_status(f"已挂载 {mounted_vfs} 个 pak 包（{mounted_files} 文件），正在筛选数据表…")
+            elif parts[0] == "UNLOADED" and len(parts) >= 2:
+                unloaded_vfs = int(parts[1])
             elif parts[0] == "TOTAL" and len(parts) >= 3:
                 tot, skp = int(parts[1]), int(parts[2])
                 skipped = skp
@@ -919,11 +1010,19 @@ def unpack_paks(
         detail = "\n".join(tail_lines[-8:])
         raise RuntimeError(f"解包工具退出异常 (code={rc})：\n{detail}")
 
+    if unloaded_vfs > 0:
+        detail = "\n".join(tail_lines[-10:])
+        raise RuntimeError(
+            f"有 {unloaded_vfs} 个游戏 pak 包未能挂载（可能游戏启用了新版加密算法或密钥变更，"
+            f"已中止写入以避免旧版数据覆盖）：\n{detail}"
+        )
+
     return {
         "paks_path": str(resolved),
         "out_dir": str(target_out),
         "mounted_vfs": mounted_vfs,
         "mounted_files": mounted_files,
+        "unloaded_vfs": unloaded_vfs,
         "exported": exported,
         "skipped": skipped,
         "failed": failed,

@@ -48,7 +48,9 @@ UNCERTAIN_SPEED_TRAITS = frozenset({
 @dataclass
 class TraitEffect:
     move_element: str
+    att_element: str = ""  # 攻方出招系别（含展翅改系，不受守方修正擦除影响）
     effective_power_pct: float = 0.0
+    power_pct_bonus: float = 0.0  # 归入攻方技能威力百分比乘区（与 powerPercent Buff 同桶相加）
     flat_power_bonus: float = 0.0
     atk_mod_override: float | None = None
     def_mod_override: float | None = None
@@ -67,9 +69,15 @@ def _positive_buff_stacks(ps, db) -> int:
     total = 0
     for bid, n in ps.buffs.items():
         mods = db.buff_mods(bid)
-        if any(isinstance(v, (int, float)) and v > 0 for k, v in mods.items()
-               if k in ("phyAtkPercent", "magAtkPercent", "phyDefPercent", "magDefPercent",
-                        "speedPercent", "speedFlat", "flatPowerBonus", "powerPercent")):
+        has_pos = any(
+            isinstance(v, (int, float)) and v > 0 for k, v in mods.items()
+            if k in ("phyAtkPercent", "magAtkPercent", "phyDefPercent", "magDefPercent",
+                     "speedPercent", "speedFlat", "flatPowerBonus", "powerPercent")
+        ) or any(
+            isinstance(d, dict) and any(isinstance(v, (int, float)) and v > 0 for v in d.values())
+            for k, d in mods.items() if k in ("powerPercentByType", "flatPowerBonusByType")
+        )
+        if has_pos:
             total += max(1, int(n))
     return total
 
@@ -90,13 +98,14 @@ def eval_traits(
     at = att.pet.trait_id if att and att.pet else 0
     dt = tgt.pet.trait_id if tgt and tgt.pet else 0
     elem = sk.element
-    eff = TraitEffect(move_element=elem)
+    eff = TraitEffect(move_element=elem, att_element=elem)
     if at in UNCERTAIN_NARROW_TRAITS or dt in UNCERTAIN_NARROW_TRAITS:
         eff.uncertain_for_narrow = True
 
-    # ---- 1. 攻方属性转换特性（必须最先执行，影响克制与本系） ----
+    # ---- 1. 攻方属性转换特性（影响攻方特性、本系、克制与单系 Buff） ----
     if at == 200127 and elem == "普通":  # 展翅：普通系变为翼系
         elem = "翼"
+        eff.att_element = elem
         eff.move_element = elem
         eff.tags.append("展翅→翼")
 
@@ -137,23 +146,34 @@ def eval_traits(
         if elem not in att_types:
             eff.effective_power_pct += 50.0
             eff.tags.append("涂鸦+50%")
-    elif at == 200120 and elem == "地":  # 冻土：每携带1个冰系技能，地系威力+10%
-        if att.skills:
-            ice_cnt = sum(1 for sid in att.skills if (db.get_skill(sid) and db.get_skill(sid).element == "冰"))
-            if ice_cnt:
-                eff.effective_power_pct += 10.0 * ice_cnt
-                eff.tags.append(f"冻土+{10 * ice_cnt}%")
-        else:
-            eff.uncertain_for_narrow = True
-    elif at == 200228:  # 向心力：1/2号位技能威力+30
+    elif at == 200120 and elem == "地":  # 冻土：每携带1个冰系技能，地系威力+15%（防与 Buff 20230571 重复计算）
+        if 20230571 not in att.buffs:
+            if att.skills:
+                ice_cnt = sum(1 for sid in att.skills if (db.get_skill(sid) and db.get_skill(sid).element == "冰"))
+                if ice_cnt:
+                    eff.effective_power_pct += 15.0 * ice_cnt
+                    eff.tags.append(f"冻土+{15 * ice_cnt}%")
+            else:
+                eff.uncertain_for_narrow = True
+    elif at in (200228, 280045):  # 向心力 / 向心加速度：1/2号位技能威力+30
         if att.skills and sk.id in att.skills[:2]:
             eff.flat_power_bonus += 30.0
-            eff.tags.append("向心力+30")
+            eff.tags.append(("向心加速度" if at == 280045 else "向心力") + "+30")
     elif at in (200243, 289101):  # 变形活画：敌方每有1层增益，威力+10%
         stks = _positive_buff_stacks(tgt, db)
         if stks:
             eff.effective_power_pct += 10.0 * stks
             eff.tags.append(f"变形活画+{10 * stks}%")
+    elif at == 200106 and elem == "地":  # 观星：敌方每有1层星陨印记，地系技能威力+20%
+        sf_stks = sum(max(1, int(n)) for bid, n in tgt.buffs.items() if int(bid) in (20940010, 20940011))
+        if sf_stks:
+            eff.effective_power_pct += 20.0 * sf_stks
+            eff.tags.append(f"观星+{20 * sf_stks}%")
+    elif at == 280011:  # 坠星：敌方每有1层星陨印记，技能威力+20%
+        sf_stks = sum(max(1, int(n)) for bid, n in tgt.buffs.items() if int(bid) in (20940010, 20940011))
+        if sf_stks:
+            eff.effective_power_pct += 20.0 * sf_stks
+            eff.tags.append(f"坠星+{20 * sf_stks}%")
     elif at == 200315 and elem == "虫":  # 热成像：上回合有火系技能，虫系威力+100%
         if last_round_elements and "火" in last_round_elements:
             eff.effective_power_pct += 100.0
@@ -166,6 +186,51 @@ def eval_traits(
         if def_mod_pct > 0:
             eff.def_mod_override = 0.0
             eff.tags.append("小光无视防+")
+    elif at == 200343:  # 童心（不倒奇驹）：无视敌方攻防属性增益与减益
+        if def_mod_pct != 0:
+            eff.def_mod_override = 0.0
+            eff.tags.append("童心无视防变化")
+    elif at == 200352 and sk.cost == 1:  # 伏击（飞天刀螂）：能耗为1的技能使用次数+1
+        eff.tags.append("伏击×2")
+    elif at == 200355 and elem == "光":  # 灵光一闪（狐光大师）：入场首回合光系攻击技能随机获迸发效果
+        eff.uncertain_for_narrow = True
+    elif at == 200362:  # 拖龙骨（藻目舟）：每有1能量技能威力+10%（最多+100%；防与 Buff 20520241 重复）
+        if 20520241 not in att.buffs:
+            # 缺服务端 20520241 时 att.energy 在 BPT_SKILL_CAST 后可能已扣费，预览可用但反推保守跳过
+            eff.uncertain_for_narrow = True
+            if att.energy:
+                bonus = 10.0 * min(10, int(att.energy))
+                eff.power_pct_bonus += bonus
+                eff.tags.append(f"拖龙骨+{int(bonus)}%")
+    elif at == 200363:  # 孤岛放逐（朽木船）：敌方相对10点每失1能量威力+10%（防与 21080370 重复）
+        if 21080370 not in att.buffs:
+            # 优先读取服务端可见展示镜像 Buff (20520251 / 20520253..20520262) 层数，其次按敌方实时能量推算
+            mirror_stk = sum(
+                max(1, int(n)) for bid, n in att.buffs.items()
+                if int(bid) == 20520251 or 20520253 <= int(bid) <= 20520262
+            )
+            if mirror_stk > 0:
+                eff.power_pct_bonus += 10.0 * mirror_stk
+                eff.tags.append(f"孤岛放逐+{10 * mirror_stk}%")
+            elif tgt and tgt.energy is not None:
+                lost = max(0, 10 - int(tgt.energy))
+                if lost > 0:
+                    eff.power_pct_bonus += 10.0 * lost
+                    eff.tags.append(f"孤岛放逐+{10 * lost}%")
+            else:
+                eff.uncertain_for_narrow = True
+    elif at == 200365:  # 飞身刺（具足秘剑）：攻击时驱散自身增益，每层威力+20%（由 21080390 挂载）
+        if 21080390 not in att.buffs and _positive_buff_stacks(att, db) > 0:
+            eff.uncertain_for_narrow = True
+            eff.tags.append("飞身刺驱散增威")
+    elif at in (200369, 280043):  # 虎啸 / 骑士誓言：携带技能威力-30%，攻击后追加冰系物伤
+        eff.effective_power_pct -= 30.0
+        eff.uncertain_for_narrow = True
+        eff.tags.append("虎啸-30%" if at == 200369 else "骑士誓言-30%")
+    elif at == 200370 and elem == "普通":  # 魔法彩铅（彩尖猬）：普通系造成随机系别伤害且威力+20%
+        eff.power_pct_bonus += 20.0
+        eff.uncertain_for_narrow = True
+        eff.tags.append("魔法彩铅+20%随机系")
 
     # ---- 2b. 特殊技能动态威力（圣龙斩：战斗中每提升1级威力+20） ----
     if sk.id in (7000399, 7000400):
@@ -175,11 +240,21 @@ def eval_traits(
             eff.flat_power_bonus += bonus
             eff.tags.append(f"圣龙斩+{int(bonus)}")
 
+    # ---- 2c. 守方伤害系别覆写（须在攻方技能系别特性之后执行，影响克制、本系与守方单系减伤） ----
+    if dt == 200371 and elem != "普通":  # 修正擦除（抹抹擦）：受击时敌方技能只能造成普通系伤害
+        elem = "普通"
+        eff.move_element = elem
+        eff.tags.append("修正擦除→普通")
+
     # ---- 3. 守方减伤/增伤/免疫特性 ----
     if dt == 200276:  # 小光（守方）：无视敌方攻击属性增益
         if atk_mod_pct > 0:
             eff.atk_mod_override = 0.0
             eff.tags.append("小光无视攻+")
+    elif dt == 200343:  # 童心（守方）：无视敌方攻击属性增益与减益
+        if atk_mod_pct != 0:
+            eff.atk_mod_override = 0.0
+            eff.tags.append("童心无视攻变化")
     elif dt == 200127:  # 展翅（守方）：后于敌方行动，受到的伤害+25%
         if acted_first is True:
             eff.dmg_mult_percents.append(25.0)
