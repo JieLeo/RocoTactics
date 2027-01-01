@@ -376,6 +376,17 @@ class BattleTracker:
         else:
             self._note("天气消散")
 
+    @staticmethod
+    def _same_species(pid1, pid2) -> bool:
+        if not pid1 or not pid2:
+            return False
+        a, b = int(pid1), int(pid2)
+        if a >= 900_000_000:
+            a %= 900_000_000
+        if b >= 900_000_000:
+            b %= 900_000_000
+        return a == b
+
     def _on_pet_state(self, ev: dict) -> None:
         side = ev["side"]
         slot = ev.get("slot")
@@ -385,7 +396,7 @@ class BattleTracker:
         for aid in (ev.get("area_buff_ids") or []):
             self.area_buff_ids.add(int(aid))
         ps = self._get(side, slot, None) if slot is not None else self._get(side, None, ev.get("pet_id"))
-        if not is_evolve and ps is not None and ev.get("pet_id") and ps.pet_id and int(ev["pet_id"]) != int(ps.pet_id):
+        if not is_evolve and ps is not None and ev.get("pet_id") and ps.pet_id and not self._same_species(ev["pet_id"], ps.pet_id):
             ps = None  # 常规状态包绝不覆盖不同精灵；局内进化 (evolve=True) 才原地更新形态
         has_server_buffs = ev.get("buffs") is not None
         if ps is None:
@@ -425,7 +436,8 @@ class BattleTracker:
                             ps.ranges = ps.estimator.ranges()
             if ev.get("current_hp") is not None:
                 ps.cur_hp = int(ev["current_hp"])
-                ps.alive = ps.cur_hp > 0
+                if ps.max_hp > 0 or ev.get("max_hp"):
+                    ps.alive = ps.cur_hp > 0
             if is_revive:
                 ps.alive = True
                 if ps.cur_hp <= 0 and ps.max_hp > 0:

@@ -140,6 +140,19 @@ def _extract_active_skills(raw_list) -> list[int]:
     return [sid for _, _, sid in picked]
 
 
+def _pos_iv(v: Any) -> int | None:
+    """提取严格大于 0 的正整数 ID（将 0/None 统一视为缺失，避免 unit_id=0 污染 unit_map）。"""
+    val = _iv(v)
+    return val if (val is not None and val > 0) else None
+
+
+def _norm_pet_base_id(v: Any) -> int | None:
+    val = _pos_iv(v)
+    if val is None:
+        return None
+    return val % 900_000_000 if val >= 900_000_000 else val
+
+
 class EventConverter:
     def __init__(self):
         self.my_pet_ids: set[int] = set()
@@ -148,6 +161,8 @@ class EventConverter:
         self.enemy_uin: int | None = None
         self._my_has_enemy_flag: bool = False
         self.unit_map: dict[int, tuple[str, int]] = {}  # battle_unit_id -> (side, slot_idx)
+        self.gid_map: dict[tuple[str, int], int] = {}   # (side, pet_gid) -> slot_idx
+        self.slot_meta: dict[str, dict[int, dict]] = {"my": {}, "enemy": {}}
         self.team_counts: dict[str, int] = {"my": 0, "enemy": 0}
         self._battle_key: tuple | None = None
         self._last_round_key: tuple | None = None
@@ -156,6 +171,8 @@ class EventConverter:
     def reset_battle(self):
         self._seen.clear()
         self.unit_map.clear()
+        self.gid_map.clear()
+        self.slot_meta = {"my": {}, "enemy": {}}
         self.team_counts = {"my": 0, "enemy": 0}
         self.enemy_uin = None
         self._my_has_enemy_flag = False
@@ -164,10 +181,57 @@ class EventConverter:
 
     def _lookup_unit(self, uid: Any) -> tuple[str | None, int | None]:
         """仅按已登记的 unit_map 精确查询 (side, slot)，不做任何 ID 段猜测。"""
-        u = _iv(uid)
+        u = _pos_iv(uid)
         if u is None:
             return None, None
         return self.unit_map.get(u, (None, None))
+
+    def _find_existing_slot(
+        self,
+        side: str,
+        *,
+        gid: int | None,
+        base_id: int | None,
+        max_hp: int,
+        exclude_slot: int | None = None,
+    ) -> int | None:
+        """为再次切入场的宠物查找已有槽位，避免同宠反复切入占用多个栏位。"""
+        if gid:
+            hit = self.gid_map.get((side, gid))
+            if hit is not None:
+                return hit
+        norm_bid = _norm_pet_base_id(base_id)
+        if norm_bid is None:
+            return None
+        for sl, meta in self.slot_meta[side].items():
+            if exclude_slot is not None and sl == exclude_slot:
+                continue
+            if meta.get("norm_base_id") != norm_bid:
+                continue
+            # 若双方都有明确且不同的 gid，说明是同种两只不同个体，不得合并
+            m_gid = meta.get("gid")
+            if gid and m_gid and gid != m_gid:
+                continue
+            m_hp = meta.get("max_hp") or 0
+            if m_hp > 0 and max_hp > 0 and m_hp != max_hp:
+                continue
+            return sl
+        return None
+
+    def _record_slot_meta(self, side: str, slot: int, *, uid: int | None, gid: int | None,
+                          base_id: int | None, max_hp: int) -> None:
+        if uid:
+            self.unit_map[uid] = (side, slot)
+        if gid:
+            self.gid_map[(side, gid)] = slot
+        meta = self.slot_meta[side].setdefault(slot, {"norm_base_id": None, "max_hp": 0, "gid": None})
+        norm_bid = _norm_pet_base_id(base_id)
+        if norm_bid is not None:
+            meta["norm_base_id"] = norm_bid
+        if max_hp > 0:
+            meta["max_hp"] = max_hp
+        if gid:
+            meta["gid"] = gid
 
     def _side_from_uin(self, uin: int | None) -> str | None:
         if not uin:
@@ -233,20 +297,30 @@ class EventConverter:
         return side
 
     def _ensure_pet_state(self, bp: dict, side_hint: str | None = None, uid_hint: int | None = None,
-                          role_uin: int | None = None, active: bool = False) -> dict | None:
+                          role_uin: int | None = None, active: bool = False,
+                          exclude_slot: int | None = None, is_evolve: bool = False) -> dict | None:
         inside = bp.get("battle_inside_pet_info") if isinstance(bp.get("battle_inside_pet_info"), dict) else {}
-        uid = _iv(inside.get("pet_id")) or uid_hint
+        common = bp.get("battle_common_pet_info") if isinstance(bp.get("battle_common_pet_info"), dict) else {}
+        uid = _pos_iv(inside.get("pet_id")) or _pos_iv(uid_hint)
+        gid = _pos_iv(common.get("gid"))
+        base_id = (_pos_iv(inside.get("base_conf_id")) or _pos_iv(common.get("base_conf_id"))
+                   or _pos_iv(inside.get("conf_id")) or _pos_iv(common.get("conf_id")))
+        battr = [_iv(x) or 0 for x in _as_list(inside.get("battle_attr"))]
+        max_hp = battr[1] if len(battr) >= 2 and battr[1] > 0 else 0
+
         side, slot = self._lookup_unit(uid)
         if side is None:
             side = self._side_from_pet_info(bp, uid, role_uin, side_hint=side_hint)
         if side is None:
             return None
+        if slot is None and not is_evolve:
+            slot = self._find_existing_slot(
+                side, gid=gid, base_id=base_id, max_hp=max_hp, exclude_slot=exclude_slot
+            )
         if slot is None:
             slot = self.team_counts[side]
             self.team_counts[side] += 1
-        parsed = self._parse_battle_pet(bp, side, slot)
-        if uid is not None and uid not in self.unit_map:
-            self.unit_map[uid] = (side, slot)
+        parsed = self._parse_battle_pet(bp, side, slot, uid_override=uid)
         return {"kind": "pet_state", "side": side, "active": active or parsed.get("is_active", False), **parsed}
 
     def _resolve_unit(self, uid: Any, *, allow_fallback: bool = True) -> tuple[str | None, int | None]:
@@ -266,13 +340,14 @@ class EventConverter:
             return "enemy", None
         return None, None
 
-    def _parse_battle_pet(self, pinfo: dict, side: str, slot: int) -> dict:
+    def _parse_battle_pet(self, pinfo: dict, side: str, slot: int, *, uid_override: int | None = None) -> dict:
         inside = pinfo.get("battle_inside_pet_info") if isinstance(pinfo.get("battle_inside_pet_info"), dict) else {}
         common = pinfo.get("battle_common_pet_info") if isinstance(pinfo.get("battle_common_pet_info"), dict) else {}
 
-        unit_id = _iv(inside.get("pet_id"))
-        base_id = (_iv(inside.get("base_conf_id")) or _iv(common.get("base_conf_id"))
-                   or _iv(inside.get("conf_id")) or _iv(common.get("conf_id")))
+        unit_id = _pos_iv(inside.get("pet_id")) or _pos_iv(uid_override)
+        gid = _pos_iv(common.get("gid"))
+        base_id = (_pos_iv(inside.get("base_conf_id")) or _pos_iv(common.get("base_conf_id"))
+                   or _pos_iv(inside.get("conf_id")) or _pos_iv(common.get("conf_id")))
         name = _decode_name(inside.get("name")) or _decode_name(common.get("name")) or ""
         base_level = _iv(common.get("level")) or 60
         temp_level = _iv(inside.get("temp_level")) or 0
@@ -335,11 +410,11 @@ class EventConverter:
                 if elem and elem not in extra_types:
                     extra_types.append(elem)
 
-        if unit_id is not None:
-            self.unit_map[unit_id] = (side, slot)
+        self._record_slot_meta(side, slot, uid=unit_id, gid=gid, base_id=base_id, max_hp=max_hp)
 
         return {
             "unit_id": unit_id,
+            "gid": gid,
             "pet_id": base_id,
             "name": name,
             "level": level,
@@ -570,7 +645,7 @@ class EventConverter:
                 bp = pe.get("pet_info") if isinstance(pe.get("pet_info"), dict) else None
                 side, _ = self._resolve_unit(uid)
                 if bp:
-                    ev = self._ensure_pet_state(bp, side_hint=side, uid_hint=uid, active=False)
+                    ev = self._ensure_pet_state(bp, side_hint=side, uid_hint=uid, active=False, is_evolve=True)
                     if ev:
                         ev["evolve"] = True
                         ev["refresh_skills"] = True
@@ -647,22 +722,26 @@ class EventConverter:
             # 5) 换宠 (BPT_CHANGE_PET = 13)
             elif ptype == 13 and isinstance(info.get("change_pet"), dict):
                 cp = info["change_pet"]
-                new_uid = _iv(cp.get("battle_pet_id"))
-                old_uid = _iv(cp.get("rest_pet_id"))
+                new_uid = _pos_iv(cp.get("battle_pet_id"))
+                old_uid = _pos_iv(cp.get("rest_pet_id"))
                 role_uin = _iv(cp.get("player_id"))
                 side, slot = self._lookup_unit(new_uid)
                 old_side, old_slot = self._lookup_unit(old_uid)
                 side_hint = side or old_side or self._side_from_uin(role_uin)
                 bp = cp.get("battle_pet_info") if isinstance(cp.get("battle_pet_info"), dict) else None
                 if bp:
-                    ev = self._ensure_pet_state(bp, side_hint=side_hint, uid_hint=new_uid, role_uin=role_uin, active=True)
+                    excl = old_slot if (old_slot is not None and old_side == side_hint) else None
+                    ev = self._ensure_pet_state(
+                        bp, side_hint=side_hint, uid_hint=new_uid, role_uin=role_uin,
+                        active=True, exclude_slot=excl,
+                    )
                     if ev:
-                        if old_slot is not None and old_side == ev["side"]:
+                        if old_slot is not None and old_side == ev["side"] and old_slot != ev["slot"]:
                             ev["rest_slot"] = old_slot
                         evs.append(ev)
                 elif side_hint and slot is not None:
                     sw = {"kind": "switch", "side": side_hint, "slot": slot}
-                    if old_slot is not None and old_side == side_hint:
+                    if old_slot is not None and old_side == side_hint and old_slot != slot:
                         sw["rest_slot"] = old_slot
                     evs.append(sw)
 

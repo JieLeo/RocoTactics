@@ -684,6 +684,126 @@ def test_pvp_enemy_switch_and_supply_with_low_unit_ids_never_hijacks_my_side():
     assert tr2.active_pet("my").pet_id == 3006
 
 
+def test_enemy_repeated_reentry_reuses_same_slot_and_preserves_state():
+    """敌方同一只宠物反复切入场（即使 unit_id 变化/为 0/无 gid/异色 ID），必须复用原栏位且保留已暴露技能与持久 Buff。"""
+    from core.battle_tracker import BattleTracker
+    from core.database import RocoDatabase
+
+    db = RocoDatabase()
+    tr = BattleTracker(db)
+    c = EventConverter()
+    c.my_uin = 10001
+
+    enter = {
+        "round": 1,
+        "init_info": {
+            "battle_id": 99200, "battler_uin": 10001,
+            "player_team": [
+                {"base": {"role_uin": 10001}, "pets": [
+                    {"battle_inside_pet_info": {
+                        "pet_id": 1, "base_conf_id": 3006, "pos": 1, "is_entered": True, "owner_uin": 10001,
+                        "battle_attr": [0, 350, 260, 220, 200, 190, 240] + [0] * 18 + [350],
+                        "skill_round_data": [{"skill_id": 7040370, "pos": 1}],
+                    }, "battle_common_pet_info": {"gid": 50001, "level": 60, "energy": 10}},
+                ]},
+            ],
+            "enemy_team": [
+                {"base": {"role_uin": 20002}, "pets": [
+                    {"battle_inside_pet_info": {
+                        "pet_id": 7, "base_conf_id": 3037, "pos": 1, "is_entered": True, "owner_uin": 20002,
+                        "battle_attr": [0, 320] + [0] * 23 + [320],
+                    }, "battle_common_pet_info": {"level": 60, "energy": 10}},
+                ]},
+            ],
+        },
+    }
+    for e in c.convert("battle_enter", {}, decoded=enter, opcode=0x1316):
+        tr.on_event(e)
+    # 敌方 1 号宠 (3037 岚鸟) 暴露 1 招并挂上持久冻结
+    tr.on_event({"kind": "skill_cast", "side": "enemy", "slot": 0, "skill_id": 7150110, "perform_type": 1})
+    tr.on_event({"kind": "effect_apply", "side": "enemy", "slot": 0, "effect_id": 20580010, "stack": 2})
+
+    # 切上 2 号宠 (3437 燃薪虫, unit_id=8)
+    for e in c.convert("pvp_perform", {}, decoded={
+        "perform_cmd": {"round": 1, "seq_num": 1, "perform_info": [
+            {"type": {"value": 13}, "group_id": 1, "exec_index": 1,
+             "change_pet": {
+                 "player_id": 20002, "rest_pet_id": 7, "battle_pet_id": 8,
+                 "battle_pet_info": {
+                     "battle_inside_pet_info": {
+                         "pet_id": 8, "base_conf_id": 3437, "pos": 1, "is_entered": True,
+                         "battle_attr": [0, 360] + [0] * 23 + [360],
+                     },
+                     "battle_common_pet_info": {"gid": 90002, "level": 60, "energy": 10},
+                 },
+             }},
+        ]}
+    }, opcode=0x13FC):
+        tr.on_event(e)
+    assert len(tr.team["enemy"]) == 2 and tr.active_pet("enemy").pet_id == 3437
+
+    # 反复切回 1 号宠 (3037)：故意给全新的 unit_id=17 且不带 gid（甚至异色 900003037），应复用 slot 0！
+    for e in c.convert("pvp_perform", {}, decoded={
+        "perform_cmd": {"round": 2, "seq_num": 2, "perform_info": [
+            {"type": {"value": 13}, "group_id": 2, "exec_index": 1,
+             "change_pet": {
+                 "player_id": 20002, "rest_pet_id": 8, "battle_pet_id": 17,
+                 "battle_pet_info": {
+                     "battle_inside_pet_info": {
+                         "pet_id": 17, "base_conf_id": 900003037, "pos": 1, "is_entered": True,
+                         "battle_attr": [0, 320] + [0] * 23 + [280],
+                     },
+                     "battle_common_pet_info": {"level": 60, "energy": 9},
+                 },
+             }},
+        ]}
+    }, opcode=0x13FC):
+        tr.on_event(e)
+    assert len(tr.team["enemy"]) == 2
+    assert tr.active["enemy"] == 0 and tr.active_pet("enemy").skills == [7150110]
+
+    # 再切回 2 号宠 (3437)：给全新 unit_id=18 但同 gid=90002，以及 unit_id=0 同步包，均应复用 slot 1！
+    for e in c.convert("pvp_perform", {}, decoded={
+        "perform_cmd": {"round": 3, "seq_num": 3, "perform_info": [
+            {"type": {"value": 13}, "group_id": 3, "exec_index": 1,
+             "change_pet": {
+                 "player_id": 20002, "rest_pet_id": 17, "battle_pet_id": 18,
+                 "battle_pet_info": {
+                     "battle_inside_pet_info": {
+                         "pet_id": 0, "base_conf_id": 3437, "pos": 1, "is_entered": True,
+                         "battle_attr": [0, 360] + [0] * 23 + [310],
+                     },
+                     "battle_common_pet_info": {"gid": 90002, "level": 60, "energy": 10},
+                 },
+             }},
+        ]}
+    }, opcode=0x13FC):
+        tr.on_event(e)
+    assert len(tr.team["enemy"]) == 2
+    assert tr.active["enemy"] == 1 and tr.active_pet("enemy").cur_hp == 310
+
+    # 其余 4 只不同敌宠依次上场，最终敌方恰好占满 6 个不重复栏位
+    for seq, (uid, pid) in enumerate([(19, 3011), (20, 3004), (21, 3063), (22, 3107)], start=4):
+        for e in c.convert("pvp_perform", {}, decoded={
+            "perform_cmd": {"round": seq, "seq_num": seq, "perform_info": [
+                {"type": {"value": 13}, "group_id": seq, "exec_index": 1,
+                 "change_pet": {
+                     "player_id": 20002, "rest_pet_id": 18, "battle_pet_id": uid,
+                     "battle_pet_info": {
+                         "battle_inside_pet_info": {
+                             "pet_id": uid, "base_conf_id": pid, "pos": 1, "is_entered": True,
+                             "battle_attr": [0, 330] + [0] * 23 + [330],
+                         },
+                         "battle_common_pet_info": {"level": 60, "energy": 10},
+                     },
+                 }},
+            ]}
+        }, opcode=0x13FC):
+            tr.on_event(e)
+    assert len(tr.team["enemy"]) == 6
+    assert [p.pet_id for p in tr.team["enemy"]] == [3037, 3437, 3011, 3004, 3063, 3107]
+
+
 def test_rkpp_import_and_ifaces():
     svc = CaptureService(lambda e: None)
     ifaces = svc.list_interfaces()
