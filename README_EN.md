@@ -8,7 +8,7 @@ A lightweight, transparent always-on-top **PvP** HUD assistant for *Roco Kingdom
 
 - **Transparent Always-on-Top HUD**: Draggable, 4-edge resizable, collapsible, adjustable opacity and font size, with global hotkeys `F8` (show/hide) and `F9` (click-through toggle).
 - **Real-Time PvP Battle Sync**: Passively parses local game traffic (read-only) to track 6v6 teams, HP, energy (including dynamic max energy), weather, in-battle temporary levels (including levels above 60), switches/replacements, revives, in-battle evolutions, and 3-tier Buff lifecycles (temporary buffs cleared on switch, persistent pet buffs cleared only on KO such as Freeze, and field/area marks inherited on switch).
-- **Deterministic Damage & Joint Nature/Stat Narrowing**: Float32 deterministic damage engine with arbitrary-level stat formulas (automatically rescaling on in-battle level changes) showing damage ranges, type effectiveness, and KO verdicts for your 4 skills. Jointly narrows opponent natures (31 natures × 0–60 discrete IVs) and stat ranges from valid observed HP, damage (including 50%–90% fixed-reduction counter/defense skills), and turn order (safely skipping 100% reduction, endure-at-1HP clamps, misses, passive/counter hits, and unmodeled buffs). Opponent skill slots display only active moves actually cast in the current match, leaving uncast slots blank.
+- **Deterministic Damage, Extra/DoT Settlement & Joint Nature/Stat Narrowing**: Float32 deterministic damage engine with arbitrary-level stat formulas (automatically rescaling on in-battle level changes) showing damage ranges, type effectiveness, and KO verdicts for your 4 skills. Counter-attacking moves display **dual normal & counter damage**; automatically computes **Starfall mark detonation, Reconstruct bonus damage**, and **end-of-round Poison/Burn/Leech/Heal settlement & Electric burst warnings** (with combined-settlement KO indicators). Jointly narrows opponent natures (31 natures × 0–60 discrete IVs) and stat ranges from valid observed HP, damage (including 50%–90% fixed-reduction counter/defense skills), and turn order (safely skipping 100% reduction, endure-at-1HP clamps, misses, passive/counter/indirect hits, and unmodeled buffs). Opponent skill slots display only regular active moves actually cast in the current match, leaving uncast slots blank.
 - **One-Click Local Pak Data Update**: Open `≡` → **Update Data** and enter your local `Win64\NRC\Content\Paks` folder (or game install root / Android `.apk`) to incrementally extract and update pets, skills, buffs, and protocol schemas in seconds—no waiting for a new release.
 
 ## Quick Start
@@ -43,9 +43,9 @@ For a player-friendly UI walkthrough, see [操作指南.md](操作指南.md) (Ch
 ```powershell
 # First publish tools/nrc_unpack_src/ to tools/NrcUnpack.exe (requires .NET 10 SDK & CUE4Parse rocom branch)
 pip install pyinstaller
-python scripts/build_release.py --version 1.1.2
+python scripts/build_release.py --version 1.1.3
 ```
-Outputs are generated under `release/RocoTactics/` and `release/RocoTactics-win64-v1.1.2.zip`.
+Outputs are generated under `release/RocoTactics/` and `release/RocoTactics-win64-v1.1.3.zip`.
 
 ## Credits & References
 
